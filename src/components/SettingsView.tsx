@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   Bell,
-  Check,
+  BellRing,
   CheckCircle2,
   Clock,
   Code2,
@@ -12,12 +13,14 @@ import {
   MapPin,
   Moon,
   Plus,
+  Send,
   Shield,
   Sliders,
   Sparkles,
   Sun,
   Trash2,
   Upload,
+  Volume2,
 } from "lucide-react";
 import {
   clearAllStores,
@@ -32,23 +35,22 @@ import {
   AppPreferences,
   GoalSettings,
   NotificationSetting,
-  NotificationType,
   OutsideReason,
   Shop,
 } from "../types/domain";
-import { formatNumber, hashPin } from "../utils/dhakaTime";
-
-const NOTIFICATION_LABELS: Record<NotificationType, { bn: string; en: string }> = {
-  SHOP_OPENING_REMINDER: { bn: "দোকান খোলার রিমাইন্ডার", en: "Preferred Shop Opening Reminder" },
-  DAILY_TARGET_PROGRESS: { bn: "দৈনিক লক্ষ্য অগ্রগতি", en: "Daily Target Progress Alert" },
-  CHECKOUT_REMINDER: { bn: "Check Out রিমাইন্ডার", en: "Check Out Reminder" },
-  GPS_ARRIVAL: { bn: "জিপিএস আগমন নিশ্চিতকরণ", en: "GPS Arrival Confirmation" },
-  GPS_DEPARTURE: { bn: "জিপিএস প্রস্থান নিশ্চিতকরণ", en: "GPS Departure Confirmation" },
-  MISSING_SESSION_WARNING: { bn: "অনুপস্থিত সেশন সতর্কতা", en: "Missing Session Warning" },
-  DAILY_SUMMARY: { bn: "দৈনিক সারসংক্ষেপ", en: "Daily Summary" },
-  WEEKLY_REPORT: { bn: "সাপ্তাহিক রিপোর্ট", en: "Weekly Report" },
-  GOAL_ACHIEVEMENT: { bn: "লক্ষ্য অর্জন অভিনন্দন", en: "Goal Achievement Notification" },
-};
+import { formatCurrencyBDT, formatNumber, formatTimeDhaka, hashPin } from "../utils/dhakaTime";
+import {
+  ALERT_EVENT_NAME,
+  AlertLogEntry,
+  clearAlertHistory,
+  getAlertAudioPrefs,
+  getAlertHistory,
+  getSystemNotificationPermission,
+  NOTIFICATION_LABELS,
+  requestSystemNotificationPermission,
+  setAlertAudioPrefs,
+  triggerSystemNotification,
+} from "../utils/notifications";
 
 export const SettingsView: React.FC<{
   shop: Shop | null;
@@ -56,21 +58,26 @@ export const SettingsView: React.FC<{
   goalSettings: GoalSettings;
   notifications: NotificationSetting[];
   reasons: OutsideReason[];
+  initialSubTab?: "GOALS" | "GENERAL" | "LOCATION" | "NOTIFICATIONS" | "BACKUP" | "ANDROID";
   onRefresh: () => Promise<void>;
-}> = ({ shop, prefs, goalSettings, notifications, reasons, onRefresh }) => {
+}> = ({ shop, prefs, goalSettings, notifications, reasons, initialSubTab, onRefresh }) => {
   const lang = prefs.language;
   const nf = prefs.numberFormat;
 
   const [subTab, setSubTab] = useState<"GOALS" | "GENERAL" | "LOCATION" | "NOTIFICATIONS" | "BACKUP" | "ANDROID">(
-    "GOALS"
+    initialSubTab ?? "GOALS"
   );
+
+  useEffect(() => {
+    if (initialSubTab) setSubTab(initialSubTab);
+  }, [initialSubTab]);
 
   // Shop location form
   const [shopName, setShopName] = useState(shop?.name ?? "");
   const [shopAddress, setShopAddress] = useState(shop?.address ?? "");
   const [lat, setLat] = useState(shop?.latitude !== null && shop?.latitude !== undefined ? String(shop.latitude) : "");
   const [lng, setLng] = useState(shop?.longitude !== null && shop?.longitude !== undefined ? String(shop.longitude) : "");
-  const [radius, setRadius] = useState(shop?.geofenceRadius ?? 100);
+  const [radius, setRadius] = useState(shop?.geofenceRadius ?? 15);
   const [gpsEnabled, setGpsEnabled] = useState(prefs.gpsEnabled);
   const [gpsAutoConfirm, setGpsAutoConfirm] = useState(prefs.gpsAutoConfirm);
   const [gpsDelay, setGpsDelay] = useState(prefs.gpsConfirmationDelaySec);
@@ -104,16 +111,67 @@ export const SettingsView: React.FC<{
   const [restDays, setRestDays] = useState<number[]>(goalSettings.weeklyRestDays);
   const [countLunchAsWork, setCountLunchAsWork] = useState(goalSettings.countLunchAsWork);
   const [countRestAsWork, setCountRestAsWork] = useState(goalSettings.countRestAsWork);
+  const [targetMonthlyIncome, setTargetMonthlyIncome] = useState(
+    goalSettings.targetMonthlyIncome ? String(goalSettings.targetMonthlyIncome) : ""
+  );
+  const [hourlyRateTarget, setHourlyRateTarget] = useState(
+    goalSettings.hourlyRateTarget ? String(goalSettings.hourlyRateTarget) : ""
+  );
   const [goalMsg, setGoalMsg] = useState("");
   const [newReasonBn, setNewReasonBn] = useState("");
   const [newReasonEn, setNewReasonEn] = useState("");
   const [newReasonBusiness, setNewReasonBusiness] = useState(false);
+
+  // Notifications & Alert controls
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission | "unsupported">(
+    getSystemNotificationPermission
+  );
+  const [audioPrefs, setAudioPrefs] = useState(getAlertAudioPrefs);
+  const [alertHistory, setAlertHistory] = useState<AlertLogEntry[]>(getAlertHistory);
+  const [notifFeedback, setNotifFeedback] = useState("");
+
+  // Keep local form states synchronized when IndexedDB updates
+  useEffect(() => {
+    setShopName(shop?.name ?? "");
+    setShopAddress(shop?.address ?? "");
+    setLat(shop?.latitude !== null && shop?.latitude !== undefined ? String(shop.latitude) : "");
+    setLng(shop?.longitude !== null && shop?.longitude !== undefined ? String(shop.longitude) : "");
+    setRadius(shop?.geofenceRadius ?? 15);
+  }, [shop]);
+
+  useEffect(() => {
+    setGpsEnabled(prefs.gpsEnabled);
+    setGpsAutoConfirm(prefs.gpsAutoConfirm);
+    setGpsDelay(prefs.gpsConfirmationDelaySec);
+  }, [prefs.gpsEnabled, prefs.gpsAutoConfirm, prefs.gpsConfirmationDelaySec]);
+
+  useEffect(() => {
+    setDailyHours(String(Math.round((goalSettings.dailyMinutes / 60) * 10) / 10));
+    setWeeklyHours(String(Math.round((goalSettings.weeklyMinutes / 60) * 10) / 10));
+    setMonthlyHours(String(Math.round((goalSettings.monthlyMinutes / 60) * 10) / 10));
+    setPrefStart(goalSettings.preferredStart);
+    setPrefEnd(goalSettings.preferredEnd);
+    setBreakMinutes(String(goalSettings.breakMinutes));
+    setRestDays(goalSettings.weeklyRestDays);
+    setCountLunchAsWork(goalSettings.countLunchAsWork);
+    setCountRestAsWork(goalSettings.countRestAsWork);
+    setTargetMonthlyIncome(goalSettings.targetMonthlyIncome ? String(goalSettings.targetMonthlyIncome) : "");
+    setHourlyRateTarget(goalSettings.hourlyRateTarget ? String(goalSettings.hourlyRateTarget) : "");
+  }, [goalSettings]);
+
+  useEffect(() => {
+    const syncAlerts = () => setAlertHistory(getAlertHistory());
+    window.addEventListener(ALERT_EVENT_NAME, syncAlerts);
+    return () => window.removeEventListener(ALERT_EVENT_NAME, syncAlerts);
+  }, []);
 
   const handleSaveGoals = async (e: React.FormEvent) => {
     e.preventDefault();
     const dMin = Math.max(60, Math.round((Number(dailyHours) || 10) * 60));
     const wMin = Math.max(60, Math.round((Number(weeklyHours) || 60) * 60));
     const mMin = Math.max(60, Math.round((Number(monthlyHours) || 260) * 60));
+    const mIncome = Math.max(0, Number(targetMonthlyIncome) || 0);
+    const hRate = Math.max(0, Number(hourlyRateTarget) || 0);
     await putItem("goalSettings", {
       ...goalSettings,
       dailyMinutes: dMin,
@@ -125,6 +183,8 @@ export const SettingsView: React.FC<{
       weeklyRestDays: restDays,
       countLunchAsWork,
       countRestAsWork,
+      targetMonthlyIncome: mIncome,
+      hourlyRateTarget: hRate,
     });
     await onRefresh();
     setGoalMsg(lang === "bn" ? "কর্মঘণ্টা ও লক্ষ্য সেটিংস সংরক্ষিত হয়েছে।" : "Work hours & goal settings saved.");
@@ -269,9 +329,60 @@ export const SettingsView: React.FC<{
   };
 
   const handleRequestBrowserNotifications = async () => {
-    if (typeof Notification !== "undefined") {
-      await Notification.requestPermission();
-      await onRefresh();
+    const res = await requestSystemNotificationPermission();
+    setNotifPerm(res);
+    if (res === "granted") {
+      await triggerSystemNotification({
+        title: "SHOP TIME MASTER",
+        body:
+          lang === "bn"
+            ? "টপ বার নোটিফিকেশন সফলভাবে চালু হয়েছে!"
+            : "Top bar notifications are now active!",
+        type: "SYSTEM",
+        severity: "success",
+        force: true,
+      });
+      setNotifFeedback(
+        lang === "bn" ? "টপ নোটিফিকেশন বার অনুমতি সক্রিয় হয়েছে।" : "System notifications enabled."
+      );
+    } else if (res === "denied") {
+      setNotifFeedback(
+        lang === "bn"
+          ? "ব্রাউজারে নোটিফিকেশন ব্লক করা আছে — Chrome সাইট সেটিংস থেকে Allow করুন।"
+          : "Blocked by browser — allow notifications in Chrome site settings."
+      );
+    }
+    await onRefresh();
+  };
+
+  const handleSendTestAlert = async () => {
+    let perm = getSystemNotificationPermission();
+    if (perm === "default") {
+      perm = await requestSystemNotificationPermission();
+      setNotifPerm(perm);
+    }
+    const res = await triggerSystemNotification({
+      title: lang === "bn" ? "SHOP TIME MASTER — টেস্ট অ্যালার্ট" : "SHOP TIME MASTER — Test Alert",
+      body:
+        lang === "bn"
+          ? "এটি একটি পরীক্ষামূলক টপ-বার নোটিফিকেশন ও অ্যালার্ট সাউন্ড।"
+          : "This is a test top-bar notification and alert tone.",
+      type: "SYSTEM",
+      severity: "success",
+      force: true,
+    });
+    if (res.osShown) {
+      setNotifFeedback(
+        lang === "bn"
+          ? "টপ নোটিফিকেশন বারে টেস্ট অ্যালার্ট পাঠানো হয়েছে!"
+          : "Test notification sent to top notification bar!"
+      );
+    } else {
+      setNotifFeedback(
+        lang === "bn"
+          ? "ইন-অ্যাপ অ্যালার্ট চালু আছে। টপ বারে দেখতে Chrome নোটিফিকেশন অনুমতি দিন।"
+          : "In-app alert triggered. Grant Chrome permission to see it in the top bar."
+      );
     }
   };
 
@@ -475,12 +586,67 @@ export const SettingsView: React.FC<{
               </label>
             </div>
 
+            <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-3">
+              <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                {lang === "bn"
+                  ? "লক্ষ্য আয় ও ঘণ্টাপ্রতি টাকার হার (Money Rate)"
+                  : "Target Income & Hourly Money Rate (BDT)"}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-zinc-500 mb-1">
+                    {lang === "bn" ? "মাসিক লক্ষ্য আয় (৳)" : "Target Monthly Income (৳)"}
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="500"
+                    value={targetMonthlyIncome}
+                    onChange={(e) => setTargetMonthlyIncome(e.target.value)}
+                    placeholder="e.g. 52000"
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-transparent text-sm font-mono-tabular"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-zinc-500 mb-1">
+                    {lang === "bn" ? "অথবা ঘণ্টাপ্রতি রেট (৳/ঘণ্টা)" : "Or Fixed Hourly Rate (৳/hr)"}
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="10"
+                    value={hourlyRateTarget}
+                    onChange={(e) => setHourlyRateTarget(e.target.value)}
+                    placeholder="e.g. 200"
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-transparent text-sm font-mono-tabular"
+                  />
+                </div>
+              </div>
+              {(() => {
+                const mHrs = Number(monthlyHours) || 260;
+                const expRate =
+                  Number(hourlyRateTarget) > 0
+                    ? Number(hourlyRateTarget)
+                    : Number(targetMonthlyIncome) > 0 && mHrs > 0
+                      ? Number(targetMonthlyIncome) / mHrs
+                      : 0;
+                if (expRate <= 0) return null;
+                return (
+                  <p className="text-xs text-emerald-500 font-mono-tabular">
+                    {lang === "bn"
+                      ? `হিসাবকৃত লক্ষ্য রেট: ${formatCurrencyBDT(expRate, nf, 1)} / ঘণ্টা`
+                      : `Calculated Target Rate: ${formatCurrencyBDT(expRate, nf, 1)} / hr`}
+                  </p>
+                );
+              })()}
+            </div>
+
             <button
               type="submit"
               className="w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold flex items-center justify-center gap-2"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>{lang === "bn" ? "কর্মঘণ্টা সেটিংস সংরক্ষণ করুন" : "Save Working Hours"}</span>
+              <span>{lang === "bn" ? "কর্মঘণ্টা ও রেট সংরক্ষণ করুন" : "Save Working Hours & Rate"}</span>
             </button>
 
             {goalMsg && <p className="text-xs text-emerald-500">{goalMsg}</p>}
@@ -776,22 +942,43 @@ export const SettingsView: React.FC<{
             </div>
           </div>
 
-          <div className="space-y-1">
+          <div className="space-y-2">
             <div className="flex justify-between text-xs">
               <span className="text-zinc-500">{lang === "bn" ? "জিওফেন্স ব্যাসার্ধ" : "Geofence Radius"}</span>
-              <span className="font-mono-tabular font-semibold">
+              <span className="font-mono-tabular font-semibold text-emerald-500">
                 {formatNumber(radius, nf)} {lang === "bn" ? "মিটার" : "m"}
               </span>
             </div>
             <input
               type="range"
-              min={50}
+              min={5}
               max={500}
-              step={10}
+              step={5}
               value={radius}
               onChange={(e) => setRadius(Number(e.target.value))}
               className="w-full accent-emerald-500"
             />
+            <div className="flex flex-wrap gap-1.5">
+              {[5, 10, 15, 30, 50, 100].map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setRadius(m)}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono-tabular font-semibold ${
+                    radius === m
+                      ? "border-emerald-500 bg-emerald-500/15 text-emerald-500"
+                      : "border-zinc-300 dark:border-zinc-700 text-zinc-500 hover:border-emerald-500/40"
+                  }`}
+                >
+                  {formatNumber(m, nf)}m
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              {lang === "bn"
+                ? "ছোট দোকানের জন্য ৫-১৫ মিটার দিন। দোকানের ভেতরে GPS সাধারণত ±৫-১৫ মি. নড়াচড়া করতে পারে, তাই ১৫ মি. সবচেয়ে ভারসাম্যপূর্ণ।"
+                : "Use 5–15m for small shops (indoor GPS normally drifts ±5–15m, so 15m is balanced)."}
+            </p>
           </div>
 
           <div className="space-y-2.5 text-xs pt-1">
@@ -841,47 +1028,312 @@ export const SettingsView: React.FC<{
       )}
 
       {subTab === "NOTIFICATIONS" && (
-        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-6 space-y-4 max-w-2xl">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold">
-              {lang === "bn" ? "নোটিফিকেশন ও রিমাইন্ডার" : "Notifications & Reminders"}
-            </h2>
-            <button
-              type="button"
-              onClick={handleRequestBrowserNotifications}
-              className="min-h-[38px] px-3 rounded-lg border border-emerald-500/40 text-emerald-500 text-xs font-medium"
-            >
-              {lang === "bn" ? "ব্রাউজার অনুমতি দিন" : "Enable Alerts"}
-            </button>
-          </div>
-          <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
-            {notifications.map((n) => (
-              <div key={n.type} className="py-3 flex items-center justify-between gap-3">
-                <label className="flex items-center gap-3 text-sm cursor-pointer">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold flex items-center gap-2">
+                  <BellRing className="w-4 h-4 text-emerald-500" />
+                  <span>
+                    {lang === "bn" ? "টপ বার নোটিফিকেশন ও অ্যালার্ট" : "Top Bar Notifications & Alerts"}
+                  </span>
+                </h2>
+                <p className="text-xs text-zinc-500 mt-1">
+                  {lang === "bn" ? "অবস্থা:" : "Permission:"}{" "}
+                  <span
+                    className={`font-semibold ${
+                      notifPerm === "granted"
+                        ? "text-emerald-500"
+                        : notifPerm === "denied"
+                          ? "text-rose-500"
+                          : "text-amber-500"
+                    }`}
+                  >
+                    {notifPerm === "granted"
+                      ? lang === "bn"
+                        ? "চালু (অনুমোদিত)"
+                        : "Granted"
+                      : notifPerm === "denied"
+                        ? lang === "bn"
+                          ? "ব্লক করা (Chrome সেটিংসে Allow করুন)"
+                          : "Blocked in Chrome"
+                        : notifPerm === "unsupported"
+                          ? lang === "bn"
+                            ? "সমর্থিত নয়"
+                            : "Unsupported"
+                          : lang === "bn"
+                            ? "অনুমতি প্রয়োজন"
+                            : "Permission Needed"}
+                  </span>
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {notifPerm !== "granted" && notifPerm !== "unsupported" && (
+                  <button
+                    type="button"
+                    onClick={handleRequestBrowserNotifications}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                  >
+                    {lang === "bn" ? "অনুমতি দিন" : "Enable Alerts"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleSendTestAlert}
+                  className="min-h-[38px] px-3.5 rounded-xl border border-emerald-500/40 text-emerald-500 hover:bg-emerald-500/10 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{lang === "bn" ? "টেস্ট অ্যালার্ট" : "Test Alert"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await triggerSystemNotification({
+                      title: lang === "bn" ? "জরুরি অ্যালার্ম পরীক্ষা (URGENT)" : "Urgent Alarm Test",
+                      body:
+                        lang === "bn"
+                          ? "অ্যাডমিন বা জরুরি SOS অ্যালার্ট এলে ঠিক এইভাবে উচ্চ শব্দ ও টপ-বার সতর্কতা দেখাবে।"
+                          : "Admin broadcasts & SOS emergencies trigger this high-priority top-bar alarm.",
+                      type: "SYSTEM",
+                      severity: "urgent",
+                      requireInteraction: true,
+                      force: true,
+                    });
+                    setNotifFeedback(
+                      lang === "bn" ? "জরুরি অ্যালার্ম টেস্ট পাঠানো হয়েছে!" : "Urgent alarm dispatched!"
+                    );
+                  }}
+                  className="min-h-[38px] px-3.5 rounded-xl border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 text-xs font-semibold"
+                >
+                  {lang === "bn" ? "জরুরি অ্যালার্ম টেস্ট" : "Test Urgent"}
+                </button>
+              </div>
+            </div>
+
+            {notifPerm === "denied" && (
+              <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-400 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  {lang === "bn"
+                    ? "টপ নোটিফিকেশন বারে অ্যালার্ট পেতে Chrome-এর অ্যাড্রেস বারের বামের আইকনে ট্যাপ করে Notifications → Allow করুন।"
+                    : "To show top-bar alerts, tap the lock/site icon in Chrome's address bar and set Notifications to Allow."}
+                </span>
+              </div>
+            )}
+
+            {notifFeedback && <p className="text-xs text-emerald-500">{notifFeedback}</p>}
+
+            {/* Sound Profile, Vibration & Quiet Hours */}
+            <div className="space-y-3 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="flex items-center justify-between p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 cursor-pointer">
+                  <span className="text-xs font-medium inline-flex items-center gap-2">
+                    <Volume2 className="w-4 h-4 text-emerald-500" />
+                    {lang === "bn" ? "অ্যালার্ট সাউন্ড" : "Alert Sound"}
+                  </span>
                   <input
                     type="checkbox"
-                    checked={n.enabled}
-                    onChange={async (e) => {
-                      await putItem("notificationSettings", { ...n, enabled: e.target.checked });
-                      await onRefresh();
+                    checked={audioPrefs.soundEnabled}
+                    onChange={(e) => {
+                      const next = { ...audioPrefs, soundEnabled: e.target.checked };
+                      setAudioPrefs(next);
+                      setAlertAudioPrefs(next);
                     }}
-                    className="accent-emerald-500 w-4 h-4"
+                    className="w-4 h-4 accent-emerald-500"
                   />
-                  <span>{NOTIFICATION_LABELS[n.type][lang]}</span>
                 </label>
-                {n.scheduledTime !== "00:00" && (
+                <label className="flex items-center justify-between p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 cursor-pointer">
+                  <span className="text-xs font-medium">
+                    {lang === "bn" ? "মোবাইল ভাইব্রেশন" : "Vibration Alert"}
+                  </span>
                   <input
-                    type="time"
-                    value={n.scheduledTime}
-                    onChange={async (e) => {
-                      await putItem("notificationSettings", { ...n, scheduledTime: e.target.value });
-                      await onRefresh();
+                    type="checkbox"
+                    checked={audioPrefs.vibrationEnabled}
+                    onChange={(e) => {
+                      const next = { ...audioPrefs, vibrationEnabled: e.target.checked };
+                      setAudioPrefs(next);
+                      setAlertAudioPrefs(next);
                     }}
-                    className="h-9 px-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#090D0B] text-xs font-mono-tabular"
+                    className="w-4 h-4 accent-emerald-500"
                   />
-                )}
+                </label>
               </div>
-            ))}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-1.5">
+                  <label className="block text-[11px] text-zinc-500">
+                    {lang === "bn" ? "সাউন্ড প্রোফাইল (টোন)" : "Alert Sound Profile"}
+                  </label>
+                  <select
+                    value={audioPrefs.soundProfile}
+                    onChange={(e) => {
+                      const profile = e.target.value as "chime" | "bell" | "urgent" | "silent";
+                      const next = { ...audioPrefs, soundProfile: profile };
+                      setAudioPrefs(next);
+                      setAlertAudioPrefs(next);
+                    }}
+                    className="w-full h-9 px-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#090D0B] text-xs"
+                  >
+                    <option value="chime">{lang === "bn" ? "সফট চাইম (Chime)" : "Soft Chime"}</option>
+                    <option value="bell">{lang === "bn" ? "শপ বেল (Shop Bell)" : "Shop Bell"}</option>
+                    <option value="urgent">{lang === "bn" ? "হাই অ্যালার্ট (Urgent Tone)" : "High Urgent Tone"}</option>
+                    <option value="silent">{lang === "bn" ? "নীরব (Silent)" : "Silent"}</option>
+                  </select>
+                </div>
+
+                <div className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-1.5">
+                  <label className="flex items-center justify-between text-[11px] text-zinc-500 cursor-pointer">
+                    <span>{lang === "bn" ? "নীরব সময় (Quiet Hours)" : "Quiet Hours (DND)"}</span>
+                    <input
+                      type="checkbox"
+                      checked={audioPrefs.quietEnabled}
+                      onChange={(e) => {
+                        const next = { ...audioPrefs, quietEnabled: e.target.checked };
+                        setAudioPrefs(next);
+                        setAlertAudioPrefs(next);
+                      }}
+                      className="w-3.5 h-3.5 accent-emerald-500"
+                    />
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="time"
+                      value={audioPrefs.quietStart}
+                      disabled={!audioPrefs.quietEnabled}
+                      onChange={(e) => {
+                        const next = { ...audioPrefs, quietStart: e.target.value };
+                        setAudioPrefs(next);
+                        setAlertAudioPrefs(next);
+                      }}
+                      className="flex-1 h-9 px-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#090D0B] text-[11px] font-mono-tabular disabled:opacity-40"
+                    />
+                    <span className="text-xs text-zinc-500">–</span>
+                    <input
+                      type="time"
+                      value={audioPrefs.quietEnd}
+                      disabled={!audioPrefs.quietEnabled}
+                      onChange={(e) => {
+                        const next = { ...audioPrefs, quietEnd: e.target.value };
+                        setAudioPrefs(next);
+                        setAlertAudioPrefs(next);
+                      }}
+                      className="flex-1 h-9 px-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#090D0B] text-[11px] font-mono-tabular disabled:opacity-40"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
+              {notifications.map((n) => (
+                <div key={n.type} className="py-3 flex items-center justify-between gap-3">
+                  <label className="flex items-start gap-3 cursor-pointer flex-1 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={n.enabled}
+                      onChange={async (e) => {
+                        await putItem("notificationSettings", { ...n, enabled: e.target.checked });
+                        await onRefresh();
+                      }}
+                      className="accent-emerald-500 w-4 h-4 mt-0.5 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium">{NOTIFICATION_LABELS[n.type][lang]}</div>
+                      <div className="text-[11px] text-zinc-500">
+                        {lang === "bn"
+                          ? NOTIFICATION_LABELS[n.type].descBn
+                          : NOTIFICATION_LABELS[n.type].descEn}
+                      </div>
+                    </div>
+                  </label>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {n.scheduledTime !== "00:00" && (
+                      <input
+                        type="time"
+                        value={n.scheduledTime}
+                        onChange={async (e) => {
+                          await putItem("notificationSettings", { ...n, scheduledTime: e.target.value });
+                          await onRefresh();
+                        }}
+                        className="h-9 px-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#090D0B] text-xs font-mono-tabular shrink-0"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const copy = NOTIFICATION_LABELS[n.type];
+                        void triggerSystemNotification({
+                          title: copy[lang],
+                          body: lang === "bn" ? copy.descBn : copy.descEn,
+                          type: n.type,
+                          force: true,
+                        });
+                      }}
+                      className="h-9 px-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-[11px] font-medium"
+                    >
+                      {lang === "bn" ? "টেস্ট" : "Test"}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Alert History Panel */}
+          <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">
+                {lang === "bn" ? "সাম্প্রতিক অ্যালার্ট ইতিহাস" : "Recent Alert Center"}
+              </h2>
+              {alertHistory.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearAlertHistory();
+                    setAlertHistory([]);
+                  }}
+                  className="text-xs text-zinc-500 hover:text-rose-500"
+                >
+                  {lang === "bn" ? "সব মুছুন" : "Clear All"}
+                </button>
+              )}
+            </div>
+
+            {alertHistory.length === 0 ? (
+              <p className="text-xs text-zinc-500 py-8 text-center">
+                {lang === "bn"
+                  ? "এখনো কোনো অ্যালার্ট পাঠানো হয়নি। উপরের 'টেস্ট অ্যালার্ট' বোতামে চাপ দিয়ে পরীক্ষা করুন।"
+                  : "No alerts recorded yet. Tap 'Test Alert' to verify top-bar delivery."}
+              </p>
+            ) : (
+              <div className="divide-y divide-zinc-200 dark:divide-zinc-800 max-h-[560px] overflow-y-auto pr-1">
+                {alertHistory.map((item) => (
+                  <div key={item.id} className="py-3 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`text-xs font-semibold ${
+                          item.severity === "urgent"
+                            ? "text-rose-500"
+                            : item.severity === "success"
+                              ? "text-emerald-500"
+                              : item.severity === "warning"
+                                ? "text-amber-500"
+                                : "text-zinc-900 dark:text-zinc-100"
+                        }`}
+                      >
+                        {item.title}
+                      </span>
+                      <span className="text-[11px] font-mono-tabular text-zinc-500 shrink-0">
+                        {formatTimeDhaka(item.timestamp, lang, nf)}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                      {item.body}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -962,7 +1414,7 @@ export const SettingsView: React.FC<{
               {apkInfo?.available && (
                 <a
                   href="/api/android-project/apk"
-                  download="SHOP-TIME-MASTER-v1.0.0-debug.apk"
+                  download="SHOP-TIME-MASTER-v2.0.0.apk"
                   className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-2 shrink-0"
                 >
                   <Download className="w-4 h-4" />

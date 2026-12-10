@@ -248,6 +248,7 @@ export function computeIncomeMetricsForMonth(params: {
   dayMap: Map<string, DayMetrics>;
   incomeRecords: IncomeRecord[];
   dailyIncomeEntries: DailyIncomeEntry[];
+  goalSettings?: GoalSettings;
 }): IncomeMetrics {
   let physicalMin = 0;
   let businessMin = 0;
@@ -269,7 +270,14 @@ export function computeIncomeMetricsForMonth(params: {
   let netProfit = 0;
   let isConfirmed = false;
 
-  if (monthlyRec) {
+  const hasMonthlyValues =
+    monthlyRec &&
+    (monthlyRec.revenue > 0 ||
+      monthlyRec.expenses > 0 ||
+      monthlyRec.costOfGoods > 0 ||
+      monthlyRec.otherCosts > 0);
+
+  if (hasMonthlyValues && monthlyRec) {
     totalRevenue = monthlyRec.revenue;
     totalExpenses = monthlyRec.expenses + monthlyRec.costOfGoods + monthlyRec.otherCosts;
     netProfit = monthlyRec.netProfit;

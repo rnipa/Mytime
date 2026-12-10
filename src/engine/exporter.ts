@@ -95,6 +95,18 @@ export function generateCsvContent(params: {
 }
 
 export function downloadTextFile(filename: string, content: string, mimeType: string) {
+  const w = window as unknown as {
+    AndroidBridge?: { saveDownloadFile?: (f: string, m: string, c: string) => boolean };
+  };
+  if (w.AndroidBridge && typeof w.AndroidBridge.saveDownloadFile === "function") {
+    try {
+      if (w.AndroidBridge.saveDownloadFile(filename, mimeType, content)) {
+        return;
+      }
+    } catch {
+      // Fall back to standard browser blob download
+    }
+  }
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");

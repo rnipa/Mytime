@@ -101,7 +101,7 @@ export const OnboardingFlow: React.FC<{
   const [shopAddress, setShopAddress] = useState(shop?.address ?? "");
   const [lat, setLat] = useState(shop?.latitude !== null && shop?.latitude !== undefined ? String(shop.latitude) : "");
   const [lng, setLng] = useState(shop?.longitude !== null && shop?.longitude !== undefined ? String(shop.longitude) : "");
-  const [radius, setRadius] = useState(shop?.geofenceRadius ?? 100);
+  const [radius, setRadius] = useState(shop?.geofenceRadius ?? 15);
   const [dailyHours, setDailyHours] = useState(Math.round(goalSettings.dailyMinutes / 60));
   const [prefStart, setPrefStart] = useState(goalSettings.preferredStart);
   const [prefEnd, setPrefEnd] = useState(goalSettings.preferredEnd);
@@ -233,6 +233,7 @@ export const OnboardingFlow: React.FC<{
       shopSetupCompleted: true,
       locationPromptSeen: true,
       gpsEnabled: enableGps,
+      gpsAutoConfirm: enableGps ? true : prefs.gpsAutoConfirm,
     });
     await onComplete();
   };
@@ -443,11 +444,11 @@ export const OnboardingFlow: React.FC<{
                 />
                 <input
                   type="number"
-                  min={30}
+                  min={5}
                   max={1000}
                   value={radius}
-                  onChange={(e) => setRadius(Number(e.target.value) || 100)}
-                  placeholder="100m"
+                  onChange={(e) => setRadius(Number(e.target.value) || 15)}
+                  placeholder="15m"
                   className="h-10 px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#090D0B] text-xs font-mono-tabular"
                 />
               </div>
@@ -532,7 +533,7 @@ export const OnboardingFlow: React.FC<{
           </div>
           <a
             href="/api/android-project/apk"
-            download="SHOP-TIME-MASTER-v1.0.0-debug.apk"
+            download="SHOP-TIME-MASTER-v2.0.0.apk"
             className="min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shrink-0"
           >
             <Download className="w-4 h-4" />

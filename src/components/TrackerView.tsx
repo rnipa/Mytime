@@ -208,6 +208,8 @@ export const TrackerView: React.FC<{
   onStepOutside: () => void;
   onReturnToShop: () => void;
   onTogglePauseGps: () => Promise<void>;
+  onToggleAutoConfirmGps: () => Promise<void>;
+  onQuickSaveShopGps: (latitude: number, longitude: number) => Promise<void>;
   onConfirmLocationEvent: (ev: LocationEvent) => Promise<void>;
   onDismissLocationEvent: (ev: LocationEvent) => Promise<void>;
   onResolveRecoverySession: (session: TimeSession, checkOutMs: number) => Promise<void>;
@@ -226,6 +228,8 @@ export const TrackerView: React.FC<{
   onStepOutside,
   onReturnToShop,
   onTogglePauseGps,
+  onToggleAutoConfirmGps,
+  onQuickSaveShopGps,
   onConfirmLocationEvent,
   onDismissLocationEvent,
   onResolveRecoverySession,
@@ -234,6 +238,8 @@ export const TrackerView: React.FC<{
   const nf = prefs.numberFormat;
   const dict = t(lang);
   const [recoveryTimes, setRecoveryTimes] = useState<Record<string, string>>({});
+  const [capturingShopSpot, setCapturingShopSpot] = useState(false);
+  const [captureErr, setCaptureErr] = useState("");
 
   const pendingEvents = locationEvents
     .filter((e) => e.status === "PENDING_REVIEW")
@@ -246,6 +252,37 @@ export const TrackerView: React.FC<{
   const activeReason = activeOutside
     ? reasons.find((r) => r.id === activeOutside.reasonId)
     : undefined;
+
+  const hasShopCoords = shop !== null && shop.latitude !== null && shop.longitude !== null;
+  const pendingSecLeft = geofenceState.pendingTransition
+    ? Math.max(0, Math.ceil((geofenceState.pendingTransition.confirmAt - nowMs) / 1000))
+    : 0;
+
+  const handleCaptureShopSpotHere = () => {
+    if (!("geolocation" in navigator)) {
+      setCaptureErr(lang === "bn" ? "এই ব্রাউজারে জিপিএস সমর্থিত নয়।" : "Geolocation unsupported.");
+      return;
+    }
+    setCapturingShopSpot(true);
+    setCaptureErr("");
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          await onQuickSaveShopGps(
+            Number(pos.coords.latitude.toFixed(6)),
+            Number(pos.coords.longitude.toFixed(6))
+          );
+        } finally {
+          setCapturingShopSpot(false);
+        }
+      },
+      (err) => {
+        setCapturingShopSpot(false);
+        setCaptureErr(err.message);
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+    );
+  };
 
   return (
     <div className="space-y-6">
@@ -278,7 +315,7 @@ export const TrackerView: React.FC<{
             </span>
           </div>
 
-          <div className="py-4 text-center rounded-xl bg-zinc-50 dark:bg-[#090D0B] border border-zinc-200/70 dark:border-zinc-800/80">
+          <div className="py-5 text-center rounded-xl bg-zinc-50 dark:bg-[#090D0B] border border-zinc-200/70 dark:border-zinc-800/80">
             <div className="text-xs text-zinc-500 dark:text-zinc-400">
               {activeSession
                 ? lang === "bn"
@@ -314,7 +351,7 @@ export const TrackerView: React.FC<{
               <button
                 type="button"
                 onClick={activeOutside ? onReturnToShop : onCheckIn}
-                className="min-h-[50px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm sm:col-span-2"
+                className="min-h-[50px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm sm:col-span-2 transition-colors"
               >
                 {activeOutside ? dict.returnShopBtn : dict.checkInBtn}
               </button>
@@ -323,14 +360,14 @@ export const TrackerView: React.FC<{
                 <button
                   type="button"
                   onClick={onStepOutside}
-                  className="min-h-[50px] rounded-xl border border-amber-500/40 text-amber-500 hover:bg-amber-500/10 font-semibold text-sm"
+                  className="min-h-[50px] rounded-xl border border-amber-500/40 text-amber-500 hover:bg-amber-500/10 font-semibold text-sm transition-colors"
                 >
                   {dict.stepOutsideBtn}
                 </button>
                 <button
                   type="button"
                   onClick={onCheckOut}
-                  className="min-h-[50px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-sm"
+                  className="min-h-[50px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-sm transition-colors"
                 >
                   {dict.checkOutBtn}
                 </button>
@@ -341,38 +378,77 @@ export const TrackerView: React.FC<{
 
         {/* GPS Geofence Panel */}
         <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-6 space-y-4">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Navigation className="w-4 h-4 text-emerald-500" />
               <span className="text-sm font-semibold">
                 {lang === "bn" ? "স্বয়ংক্রিয় জিপিএস জিওফেন্স" : "Automatic GPS Geofence"}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={onTogglePauseGps}
-              className="min-h-[38px] px-3 rounded-lg border border-zinc-300 dark:border-zinc-700 text-xs font-medium inline-flex items-center gap-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-            >
-              {prefs.gpsPaused || !prefs.gpsEnabled ? (
-                <>
-                  <Play className="w-3.5 h-3.5 text-emerald-500" />
-                  {dict.resumeGps}
-                </>
-              ) : (
-                <>
-                  <Pause className="w-3.5 h-3.5 text-amber-500" />
-                  {dict.pauseGps}
-                </>
-              )}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => geofenceState.refreshGpsNow()}
+                disabled={geofenceState.refreshing}
+                className="min-h-[38px] px-3 rounded-lg border border-zinc-300 dark:border-zinc-700 text-xs font-medium inline-flex items-center gap-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${geofenceState.refreshing ? "animate-spin" : ""}`} />
+                <span>{lang === "bn" ? "চেক করুন" : "Check Now"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onTogglePauseGps}
+                className="min-h-[38px] px-3 rounded-lg border border-zinc-300 dark:border-zinc-700 text-xs font-medium inline-flex items-center gap-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                {prefs.gpsPaused || !prefs.gpsEnabled ? (
+                  <>
+                    <Play className="w-3.5 h-3.5 text-emerald-500" />
+                    {dict.resumeGps}
+                  </>
+                ) : (
+                  <>
+                    <Pause className="w-3.5 h-3.5 text-amber-500" />
+                    {dict.pauseGps}
+                  </>
+                )}
+              </button>
+            </div>
           </div>
+
+          {!hasShopCoords && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 space-y-2.5">
+              <p className="text-xs text-zinc-700 dark:text-zinc-200 leading-relaxed">
+                {lang === "bn"
+                  ? "অটো জিপিএস Check In/Out কাজ করার জন্য প্রথমে দোকানের বর্তমান জিপিএস অবস্থান সেভ করুন।"
+                  : "Save your shop's GPS coordinates once so automatic arrival & departure detection can work."}
+              </p>
+              <button
+                type="button"
+                onClick={handleCaptureShopSpotHere}
+                disabled={capturingShopSpot}
+                className="min-h-[40px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                <span>
+                  {capturingShopSpot
+                    ? lang === "bn"
+                      ? "লোকেশন নেওয়া হচ্ছে..."
+                      : "Capturing GPS..."
+                    : lang === "bn"
+                      ? "এই জায়গাকে দোকান হিসেবে সেভ করুন"
+                      : "Set Current Spot as Shop Location"}
+                </span>
+              </button>
+              {captureErr && <p className="text-xs text-rose-500">{captureErr}</p>}
+            </div>
+          )}
 
           <div className="divide-y divide-zinc-200 dark:divide-zinc-800 text-xs">
             <div className="py-2 flex justify-between">
               <span className="text-zinc-500">{lang === "bn" ? "দোকানের স্থানাঙ্ক" : "Shop Coordinates"}</span>
               <span className="font-mono-tabular">
-                {shop?.latitude !== null && shop?.longitude !== null && shop
-                  ? `${shop.latitude.toFixed(4)}, ${shop.longitude.toFixed(4)}`
+                {hasShopCoords && shop
+                  ? `${shop.latitude!.toFixed(4)}, ${shop.longitude!.toFixed(4)}`
                   : lang === "bn"
                     ? "নির্ধারিত নয়"
                     : "Not set"}
@@ -385,31 +461,64 @@ export const TrackerView: React.FC<{
               </span>
             </div>
             <div className="py-2 flex justify-between">
-              <span className="text-zinc-500">{lang === "bn" ? "বর্তমান দূরত্ব" : "Current Distance"}</span>
+              <span className="text-zinc-500">{lang === "bn" ? "বর্তমান দূরত্ব ও অবস্থান" : "Distance & Zone"}</span>
               <span className="font-mono-tabular">
                 {geofenceState.currentDistanceMeters !== null
-                  ? `${formatNumber(geofenceState.currentDistanceMeters, nf)} ${lang === "bn" ? "মি." : "m"}`
+                  ? `${formatNumber(geofenceState.currentDistanceMeters, nf)} ${lang === "bn" ? "মি." : "m"} · ${
+                      geofenceState.isInsideGeofence
+                        ? lang === "bn"
+                          ? "দোকানের ভেতরে"
+                          : "Inside Zone"
+                        : lang === "bn"
+                          ? "দোকানের বাইরে"
+                          : "Outside Zone"
+                    }`
                   : "—"}
               </span>
             </div>
             <div className="py-2 flex justify-between">
-              <span className="text-zinc-500">{lang === "bn" ? "লোকেশন অনুমতি" : "Location Permission"}</span>
-              <span className="font-medium capitalize">{geofenceState.permissionStatus}</span>
-            </div>
-            <div className="py-2 flex justify-between">
-              <span className="text-zinc-500">{lang === "bn" ? "নিশ্চিতকরণ বিলম্ব" : "Confirmation Delay"}</span>
-              <span className="font-mono-tabular">
-                {formatNumber(prefs.gpsConfirmationDelaySec, nf)} {lang === "bn" ? "সেকেন্ড" : "sec"}
+              <span className="text-zinc-500">{lang === "bn" ? "জিপিএস নির্ভুলতা / অনুমতি" : "Accuracy / Permission"}</span>
+              <span className="font-mono-tabular capitalize">
+                {geofenceState.currentAccuracyMeters !== null
+                  ? `±${formatNumber(geofenceState.currentAccuracyMeters, nf)}${lang === "bn" ? "মি." : "m"} · `
+                  : ""}
+                {geofenceState.permissionStatus}
               </span>
+            </div>
+            <div className="py-2.5 flex items-center justify-between gap-2">
+              <span className="text-zinc-500">
+                {lang === "bn" ? "স্বয়ংক্রিয় Check In/Out" : "Auto Check In / Out"}
+              </span>
+              <button
+                type="button"
+                onClick={onToggleAutoConfirmGps}
+                className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold border transition-colors ${
+                  prefs.gpsAutoConfirm
+                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-500"
+                    : "border-zinc-300 dark:border-zinc-700 text-zinc-500"
+                }`}
+              >
+                {prefs.gpsAutoConfirm
+                  ? lang === "bn"
+                    ? `চালু (${formatNumber(prefs.gpsConfirmationDelaySec, nf)}সে.)`
+                    : `Auto (${prefs.gpsConfirmationDelaySec}s)`
+                  : lang === "bn"
+                    ? "ম্যানুয়াল রিভিউ"
+                    : "Ask First"}
+              </button>
             </div>
           </div>
 
           {geofenceState.pendingTransition && (
-            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs text-emerald-400">
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs text-emerald-400 font-mono-tabular">
               {lang === "bn"
-                ? `জিপিএস ${geofenceState.pendingTransition.type} শনাক্ত হয়েছে — ভুয়া ইভেন্ট এড়াতে ${formatNumber(prefs.gpsConfirmationDelaySec, nf)} সেকেন্ড যাচাই চলছে...`
-                : `GPS ${geofenceState.pendingTransition.type} detected — verifying stability for ${prefs.gpsConfirmationDelaySec}s...`}
+                ? `জিপিএস ${geofenceState.pendingTransition.type === "ENTER" ? "আগমন" : "প্রস্থান"} শনাক্ত হয়েছে — ${formatNumber(pendingSecLeft, nf)} সেকেন্ডে নিশ্চিত হবে...`
+                : `GPS ${geofenceState.pendingTransition.type} detected — confirming in ${pendingSecLeft}s...`}
             </div>
+          )}
+
+          {geofenceState.accuracyWarning && (
+            <p className="text-xs text-amber-500">{geofenceState.accuracyWarning}</p>
           )}
 
           {geofenceState.errorMessage && (

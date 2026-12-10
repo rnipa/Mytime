@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   BrainCircuit,
@@ -6,9 +6,10 @@ import {
   FileSpreadsheet,
   Printer,
   Target,
+  Trash2,
   Wallet,
 } from "lucide-react";
-import { putItem, uid } from "../db/indexedDb";
+import { deleteItem, putItem, uid } from "../db/indexedDb";
 import {
   analyzeTimeLeakage,
   buildLocalProductivityCoach,
@@ -56,6 +57,7 @@ export const AnalyticsView: React.FC<{
   incomeRecords: IncomeRecord[];
   dailyIncomeEntries: DailyIncomeEntry[];
   currentStreak: number;
+  initialSubTab?: "REPORTS" | "INCOME" | "GOALS" | "COACH" | "EXPORT";
   onRefresh: () => Promise<void>;
 }> = ({
   todayStr,
@@ -69,14 +71,19 @@ export const AnalyticsView: React.FC<{
   incomeRecords,
   dailyIncomeEntries,
   currentStreak,
+  initialSubTab,
   onRefresh,
 }) => {
   const lang = prefs.language;
   const nf = prefs.numberFormat;
 
   const [subTab, setSubTab] = useState<"REPORTS" | "INCOME" | "GOALS" | "COACH" | "EXPORT">(
-    "REPORTS"
+    initialSubTab ?? "REPORTS"
   );
+  useEffect(() => {
+    if (initialSubTab) setSubTab(initialSubTab);
+  }, [initialSubTab]);
+
   const [reportPeriod, setReportPeriod] = useState<"DAILY" | "WEEKLY" | "MONTHLY" | "ANNUAL" | "CUSTOM">("WEEKLY");
   const [customStart, setCustomStart] = useState(addDaysToDhakaDate(todayStr, -13));
   const [customEnd, setCustomEnd] = useState(todayStr);
@@ -92,14 +99,24 @@ export const AnalyticsView: React.FC<{
   const [isConfirmed, setIsConfirmed] = useState(existingInc?.isConfirmed ?? false);
   const [incSavedMsg, setIncSavedMsg] = useState("");
 
+  useEffect(() => {
+    const found = incomeRecords.find((r) => r.month === incMonth);
+    setRevenue(found ? String(found.revenue) : "");
+    setExpenses(found ? String(found.expenses) : "");
+    setCogs(found ? String(found.costOfGoods) : "");
+    setOtherCosts(found ? String(found.otherCosts) : "");
+    setIsConfirmed(found?.isConfirmed ?? false);
+  }, [incMonth, incomeRecords]);
+
   // Daily optional income
   const [dailyRev, setDailyRev] = useState("");
   const [dailyExp, setDailyExp] = useState("");
+  const [dailySavedMsg, setDailySavedMsg] = useState("");
 
   // Goals state
-  const [dailyHrs, setDailyHrs] = useState(String(Math.round(goalSettings.dailyMinutes / 60)));
-  const [weeklyHrs, setWeeklyHrs] = useState(String(Math.round(goalSettings.weeklyMinutes / 60)));
-  const [monthlyHrs, setMonthlyHrs] = useState(String(Math.round(goalSettings.monthlyMinutes / 60)));
+  const [dailyHrs, setDailyHrs] = useState(String(Math.round((goalSettings.dailyMinutes / 60) * 10) / 10));
+  const [weeklyHrs, setWeeklyHrs] = useState(String(Math.round((goalSettings.weeklyMinutes / 60) * 10) / 10));
+  const [monthlyHrs, setMonthlyHrs] = useState(String(Math.round((goalSettings.monthlyMinutes / 60) * 10) / 10));
   const [prefStart, setPrefStart] = useState(goalSettings.preferredStart);
   const [prefEnd, setPrefEnd] = useState(goalSettings.preferredEnd);
   const [breakMin, setBreakMin] = useState(String(goalSettings.breakMinutes));
@@ -107,6 +124,18 @@ export const AnalyticsView: React.FC<{
   const [countLunch, setCountLunch] = useState(goalSettings.countLunchAsWork);
   const [countRest, setCountRest] = useState(goalSettings.countRestAsWork);
   const [goalSavedMsg, setGoalSavedMsg] = useState("");
+
+  useEffect(() => {
+    setDailyHrs(String(Math.round((goalSettings.dailyMinutes / 60) * 10) / 10));
+    setWeeklyHrs(String(Math.round((goalSettings.weeklyMinutes / 60) * 10) / 10));
+    setMonthlyHrs(String(Math.round((goalSettings.monthlyMinutes / 60) * 10) / 10));
+    setPrefStart(goalSettings.preferredStart);
+    setPrefEnd(goalSettings.preferredEnd);
+    setBreakMin(String(goalSettings.breakMinutes));
+    setRestDays(goalSettings.weeklyRestDays);
+    setCountLunch(goalSettings.countLunchAsWork);
+    setCountRest(goalSettings.countRestAsWork);
+  }, [goalSettings]);
 
   // AI Coach state
   const [aiLoading, setAiLoading] = useState(false);
@@ -283,6 +312,7 @@ export const AnalyticsView: React.FC<{
     await putItem("dailyIncomeEntries", item);
     setDailyRev("");
     setDailyExp("");
+    setDailySavedMsg(lang === "bn" ? "আজকের আয়-খরচ যোগ হয়েছে।" : "Daily income entry added.");
     await onRefresh();
   };
 
@@ -693,6 +723,36 @@ export const AnalyticsView: React.FC<{
                   {lang === "bn" ? "যোগ" : "Add"}
                 </button>
               </div>
+              {dailySavedMsg && <p className="text-xs text-emerald-500">{dailySavedMsg}</p>}
+              {dailyIncomeEntries.filter((d) => d.date.startsWith(incMonth)).length > 0 && (
+                <div className="pt-2 space-y-1.5 max-h-36 overflow-y-auto">
+                  {dailyIncomeEntries
+                    .filter((d) => d.date.startsWith(incMonth))
+                    .sort((a, b) => b.createdAt - a.createdAt)
+                    .map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="flex items-center justify-between text-xs px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800"
+                      >
+                        <span className="font-mono-tabular text-zinc-500">{entry.date}</span>
+                        <span className="font-mono-tabular">
+                          +{formatCurrencyBDT(entry.revenue, nf)} / -{formatCurrencyBDT(entry.expenses, nf)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await deleteItem("dailyIncomeEntries", entry.id);
+                            await onRefresh();
+                          }}
+                          aria-label="Delete"
+                          className="text-zinc-400 hover:text-rose-500 p-1"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              )}
             </div>
           </form>
 
@@ -770,6 +830,30 @@ export const AnalyticsView: React.FC<{
                   {incomeMetrics.businessHours > 0
                     ? formatCurrencyBDT(incomeMetrics.profitPerBusinessHour, nf, 1)
                     : "—"}
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between">
+                <span className="text-zinc-500">
+                  {lang === "bn"
+                    ? `মাসিক লক্ষ্য ঘণ্টা অনুযায়ী লাভ (${formatNumber(Math.round(goalSettings.monthlyMinutes / 60), nf)} ঘ.)`
+                    : `Planned Rate (${Math.round(goalSettings.monthlyMinutes / 60)}h goal)`}
+                </span>
+                <span className="font-mono-tabular font-semibold text-sky-500">
+                  {goalSettings.monthlyMinutes > 0 && incomeMetrics.totalRevenue > 0
+                    ? formatCurrencyBDT(
+                        incomeMetrics.netProfit / (goalSettings.monthlyMinutes / 60),
+                        nf,
+                        1
+                      )
+                    : (goalSettings.hourlyRateTarget ?? 0) > 0
+                      ? formatCurrencyBDT(goalSettings.hourlyRateTarget!, nf, 1)
+                      : (goalSettings.targetMonthlyIncome ?? 0) > 0 && goalSettings.monthlyMinutes > 0
+                        ? formatCurrencyBDT(
+                            goalSettings.targetMonthlyIncome! / (goalSettings.monthlyMinutes / 60),
+                            nf,
+                            1
+                          )
+                        : "—"}
                 </span>
               </div>
             </div>

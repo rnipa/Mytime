@@ -80,6 +80,8 @@ export const DEFAULT_GOAL_SETTINGS: GoalSettings = {
   weeklyRestDays: [5], // Friday default in Bangladesh
   countLunchAsWork: false,
   countRestAsWork: false,
+  targetMonthlyIncome: 0,
+  hourlyRateTarget: 0,
 };
 
 export const DEFAULT_PREFERENCES: AppPreferences = {
@@ -93,8 +95,8 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   locationPromptSeen: false,
   gpsEnabled: false,
   gpsPaused: false,
-  gpsAutoConfirm: false,
-  gpsConfirmationDelaySec: 60,
+  gpsAutoConfirm: true,
+  gpsConfirmationDelaySec: 20,
   pinHash: null,
   lastHeartbeatAt: null,
 };

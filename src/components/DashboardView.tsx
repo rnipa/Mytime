@@ -11,6 +11,7 @@ import {
   Smartphone,
   Target,
   TrendingUp,
+  Wallet,
 } from "lucide-react";
 import { t } from "../i18n/translations";
 import {
@@ -18,7 +19,6 @@ import {
   DayMetrics,
   GoalSettings,
   IncomeMetrics,
-  LocationEvent,
   OutsidePeriod,
   Shop,
   TimeSession,
@@ -55,6 +55,8 @@ export const DashboardView: React.FC<{
   onReturnToShop: () => void;
   onOpenManualEntry: () => void;
   onNavigateTrackerReview: () => void;
+  onNavigateIncome: () => void;
+  onNavigateWorkHours: () => void;
 }> = ({
   nowMs,
   todayStr,
@@ -77,6 +79,8 @@ export const DashboardView: React.FC<{
   onReturnToShop,
   onOpenManualEntry,
   onNavigateTrackerReview,
+  onNavigateIncome,
+  onNavigateWorkHours,
 }) => {
   const dict = t(prefs.language);
   const nf = prefs.numberFormat;
@@ -109,10 +113,44 @@ export const DashboardView: React.FC<{
       ? Math.min(100, Math.round((weeklyBusinessMinutes / goalSettings.weeklyMinutes) * 100))
       : 0;
 
-  const todayEstEarnings =
-    incomeMetrics.profitPerBusinessHour > 0
-      ? (totalBusMin / 60) * incomeMetrics.profitPerBusinessHour
+  const monthlyPct =
+    goalSettings.monthlyMinutes > 0
+      ? Math.min(100, Math.round((monthBusinessMinutes / goalSettings.monthlyMinutes) * 100))
       : 0;
+
+  // Money Rate & Live Earnings calculation (actual rate -> target rate fallback)
+  const monthlyTargetHours = Math.max(1, goalSettings.monthlyMinutes / 60);
+  const configuredTargetRate =
+    (goalSettings.hourlyRateTarget ?? 0) > 0
+      ? goalSettings.hourlyRateTarget!
+      : (goalSettings.targetMonthlyIncome ?? 0) > 0
+        ? goalSettings.targetMonthlyIncome! / monthlyTargetHours
+        : 0;
+
+  const hasActualIncome =
+    incomeMetrics.totalRevenue > 0 || incomeMetrics.totalExpenses > 0;
+  const hasActualTrackedHours = incomeMetrics.businessHours > 0.01;
+
+  const effectiveProfitRate =
+    hasActualIncome && hasActualTrackedHours
+      ? incomeMetrics.profitPerBusinessHour
+      : hasActualIncome && monthlyTargetHours > 0
+        ? incomeMetrics.netProfit / monthlyTargetHours
+        : configuredTargetRate;
+
+  const effectiveRevenueRate =
+    hasActualIncome && hasActualTrackedHours
+      ? incomeMetrics.revenuePerBusinessHour
+      : hasActualIncome && monthlyTargetHours > 0
+        ? incomeMetrics.totalRevenue / monthlyTargetHours
+        : configuredTargetRate;
+
+  const isUsingTargetRate = !hasActualIncome && configuredTargetRate > 0;
+  const isProjectedFromTargetHours = hasActualIncome && !hasActualTrackedHours;
+  const hasAnyRate = effectiveProfitRate !== 0 || effectiveRevenueRate > 0;
+
+  const todayEstEarnings = hasAnyRate ? (totalBusMin / 60) * effectiveProfitRate : 0;
+  const todayEstRevenue = hasAnyRate ? (totalBusMin / 60) * effectiveRevenueRate : 0;
 
   const statusText = activeSession
     ? dict.statusInside
@@ -132,6 +170,11 @@ export const DashboardView: React.FC<{
       ? Math.max(0, nowMs - activeOutside.exitTime)
       : 0;
 
+  const scheduleText =
+    lang === "bn"
+      ? `সময়সূচি: ${goalSettings.preferredStart}–${goalSettings.preferredEnd} · দৈনিক লক্ষ্য ${formatDurationCompact(targetMin, lang, nf)}`
+      : `Schedule: ${goalSettings.preferredStart}–${goalSettings.preferredEnd} · Daily Goal ${formatDurationCompact(targetMin, lang, nf)}`;
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -144,6 +187,9 @@ export const DashboardView: React.FC<{
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-zinc-900 dark:text-zinc-100 mt-1">
             {shop?.name ?? dict.appName}
           </h1>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 font-mono-tabular">
+            {scheduleText}
+          </p>
         </div>
         <div className="text-sm font-semibold flex items-center gap-2">
           <span className={statusTextColor}>{statusText}</span>
@@ -152,7 +198,11 @@ export const DashboardView: React.FC<{
             {prefs.gpsEnabled
               ? prefs.gpsPaused
                 ? dict.gpsPaused
-                : dict.gpsActive
+                : prefs.gpsAutoConfirm
+                  ? lang === "bn"
+                    ? "অটো জিপিএস চালু"
+                    : "Auto GPS Active"
+                  : dict.gpsActive
               : dict.gpsDisabled}
           </span>
         </div>
@@ -243,11 +293,13 @@ export const DashboardView: React.FC<{
                   ? `${dict.remainingTarget}: ${formatDurationCompact(remainingMin, lang, nf)}`
                   : dict.targetAchieved}
               </span>
-              {activeSession && (
-                <span className="font-mono-tabular">
-                  {activeSession.source} · {lang === "bn" ? "সক্রিয় সেশন" : "Active Session"}
-                </span>
-              )}
+              <button
+                type="button"
+                onClick={onNavigateWorkHours}
+                className="text-emerald-500 hover:underline font-medium"
+              >
+                {lang === "bn" ? "কর্মঘণ্টা পরিবর্তন" : "Edit Hours"}
+              </button>
             </div>
           </div>
 
@@ -363,8 +415,125 @@ export const DashboardView: React.FC<{
         </div>
       )}
 
-      {/* Secondary KPI Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
+      {/* Secondary KPI Grid — Working Hours & Money Rate */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-5 space-y-1.5">
+          <div className="text-xs text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
+            <span>{dict.estimatedEarningsToday}</span>
+            <Wallet className="w-4 h-4 text-emerald-500" />
+          </div>
+          <div
+            className={`text-2xl font-bold font-mono-tabular ${
+              todayEstEarnings >= 0 ? "text-emerald-500" : "text-rose-500"
+            }`}
+          >
+            {hasAnyRate ? formatCurrencyBDT(todayEstEarnings, nf) : formatCurrencyBDT(0, nf)}
+          </div>
+          <div className="text-[11px] text-zinc-500 flex items-center justify-between gap-2">
+            <span>
+              {hasAnyRate
+                ? hasActualIncome && todayEstRevenue !== todayEstEarnings
+                  ? lang === "bn"
+                    ? `বিক্রি ${formatCurrencyBDT(todayEstRevenue, nf)}`
+                    : `Est. Sales ${formatCurrencyBDT(todayEstRevenue, nf)}`
+                  : isUsingTargetRate
+                    ? lang === "bn"
+                      ? "লক্ষ্য রেট অনুযায়ী"
+                      : "Based on target rate"
+                    : lang === "bn"
+                      ? "নিট লাভ হার অনুযায়ী"
+                      : "Based on net profit rate"
+                : lang === "bn"
+                  ? "আয় বা লক্ষ্য রেট নির্ধারিত নয়"
+                  : "No income or target rate set"}
+            </span>
+            {!hasAnyRate && (
+              <button
+                type="button"
+                onClick={onNavigateIncome}
+                className="text-emerald-500 font-semibold hover:underline shrink-0"
+              >
+                {lang === "bn" ? "সেট করুন" : "Set Rate"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-5 space-y-1.5">
+          <div className="text-xs text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
+            <span>
+              {lang === "bn" ? "ঘণ্টাপ্রতি টাকার হার (Money Rate)" : "Hourly Money Rate (৳/hr)"}
+            </span>
+            <button
+              type="button"
+              onClick={onNavigateIncome}
+              className="text-[11px] text-emerald-500 font-semibold hover:underline"
+            >
+              {lang === "bn" ? "আয়-ব্যয়" : "Income"}
+            </button>
+          </div>
+          <div
+            className={`text-2xl font-bold font-mono-tabular ${
+              effectiveProfitRate >= 0 ? "text-emerald-500" : "text-rose-500"
+            }`}
+          >
+            {hasAnyRate
+              ? `${formatCurrencyBDT(effectiveProfitRate, nf, 1)}${dict.perHourUnit}`
+              : "৳০/ঘণ্টা"}
+          </div>
+          <p className="text-[11px] text-zinc-500 font-mono-tabular">
+            {hasActualIncome
+              ? isProjectedFromTargetHours
+                ? lang === "bn"
+                  ? `মাসিক লক্ষ্য ঘণ্টা অনুযায়ী · বিক্রি ${formatCurrencyBDT(effectiveRevenueRate, nf, 1)}/ঘ.`
+                  : `Target hrs basis · Sales ${formatCurrencyBDT(effectiveRevenueRate, nf, 1)}/hr`
+                : lang === "bn"
+                  ? `মোট বিক্রি: ${formatCurrencyBDT(effectiveRevenueRate, nf, 1)}/ঘ. (${incomeMetrics.isConfirmed ? "নিশ্চিত" : "আনুমানিক"})`
+                  : `Sales: ${formatCurrencyBDT(effectiveRevenueRate, nf, 1)}/hr (${incomeMetrics.isConfirmed ? "Confirmed" : "Est."})`
+              : isUsingTargetRate
+                ? lang === "bn"
+                  ? "লক্ষ্য রেট · প্রকৃত বিক্রি যোগ করলে স্বয়ংক্রিয় আপডেট হবে"
+                  : "Target rate · updates from actual sales"
+                : lang === "bn"
+                  ? "আয়-ব্যয় বা লক্ষ্য রেট দিলে ঘণ্টাপ্রতি হার দেখাবে"
+                  : "Add revenue or target rate to track ৳/hr"}
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-5 space-y-2">
+          <div className="text-xs text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
+            <span>{dict.monthWorkingHours}</span>
+            <span className="font-mono-tabular text-emerald-500 font-semibold">
+              {formatNumber(monthlyPct, nf)}%
+            </span>
+          </div>
+          <div className="text-2xl font-bold font-mono-tabular">
+            {formatDurationCompact(monthBusinessMinutes, lang, nf)}{" "}
+            <span className="text-xs font-normal text-zinc-500">
+              / {formatDurationCompact(goalSettings.monthlyMinutes, lang, nf)}
+            </span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+            <div className="h-full bg-emerald-500 rounded-full" style={{ width: `${monthlyPct}%` }} />
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-5 space-y-2">
+          <div className="text-xs text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
+            <span>{dict.weeklyTargetProgress}</span>
+            <Target className="w-4 h-4 text-emerald-500" />
+          </div>
+          <div className="text-xl font-bold font-mono-tabular">
+            {formatDurationCompact(weeklyBusinessMinutes, lang, nf)}{" "}
+            <span className="text-xs font-normal text-zinc-500">
+              / {formatDurationCompact(goalSettings.weeklyMinutes, lang, nf)} ({formatNumber(weeklyPct, nf)}%)
+            </span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+            <div className="h-full bg-emerald-500 rounded-full" style={{ width: `${weeklyPct}%` }} />
+          </div>
+        </div>
+
         <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-5 space-y-1">
           <div className="text-xs text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
             <span>{dict.productivityScore}</span>
@@ -378,60 +547,9 @@ export const DashboardView: React.FC<{
         </div>
 
         <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-5 space-y-1">
-          <div className="text-xs text-zinc-500 dark:text-zinc-400">{dict.estimatedEarningsToday}</div>
-          <div className="text-2xl font-bold font-mono-tabular text-emerald-500">
-            {todayEstEarnings > 0 ? formatCurrencyBDT(todayEstEarnings, nf) : "—"}
-          </div>
-          <p className="text-[11px] text-zinc-500">
-            {incomeMetrics.totalRevenue > 0
-              ? incomeMetrics.isConfirmed
-                ? lang === "bn"
-                  ? "নিশ্চিত মাসিক লাভের ভিত্তিতে"
-                  : "Based on confirmed net profit"
-                : lang === "bn"
-                  ? "আনুমানিক হারের ভিত্তিতে"
-                  : "Estimated rate"
-              : lang === "bn"
-                ? "আয় যোগ করলে হিসাব দেখাবে"
-                : "Add income record to calculate"}
-          </p>
-        </div>
-
-        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-5 space-y-1">
-          <div className="text-xs text-zinc-500 dark:text-zinc-400">{dict.monthWorkingHours}</div>
-          <div className="text-2xl font-bold font-mono-tabular">
-            {formatDurationCompact(monthBusinessMinutes, lang, nf)}
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-5 space-y-1">
-          <div className="text-xs text-zinc-500 dark:text-zinc-400">
-            {dict.monthlyEarningsPerHour}
-          </div>
-          <div className="text-2xl font-bold font-mono-tabular text-emerald-500">
-            {incomeMetrics.businessHours > 0 && incomeMetrics.totalRevenue > 0
-              ? `${formatCurrencyBDT(incomeMetrics.profitPerBusinessHour, nf)}${dict.perHourUnit}`
-              : "—"}
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-5 space-y-1">
           <div className="text-xs text-zinc-500 dark:text-zinc-400">{dict.currentStreak}</div>
           <div className="text-2xl font-bold font-mono-tabular">
             {formatNumber(currentStreak, nf)} {dict.daysUnit}
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111714] p-5 space-y-2">
-          <div className="text-xs text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
-            <span>{dict.weeklyTargetProgress}</span>
-            <Target className="w-4 h-4 text-emerald-500" />
-          </div>
-          <div className="text-xl font-bold font-mono-tabular">
-            {formatNumber(weeklyPct, nf)}%
-          </div>
-          <div className="h-1.5 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
-            <div className="h-full bg-emerald-500 rounded-full" style={{ width: `${weeklyPct}%` }} />
           </div>
         </div>
       </div>
@@ -455,7 +573,7 @@ export const DashboardView: React.FC<{
           </div>
           <a
             href="/api/android-project/apk"
-            download="SHOP-TIME-MASTER-v1.0.0-debug.apk"
+            download="SHOP-TIME-MASTER-v2.0.0.apk"
             className="min-h-[44px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shrink-0"
           >
             <Download className="w-4 h-4" />

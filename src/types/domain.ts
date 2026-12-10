@@ -70,6 +70,8 @@ export interface GoalSettings {
   weeklyRestDays: number[]; // 0=Sun .. 6=Sat (e.g. [5] for Friday)
   countLunchAsWork: boolean;
   countRestAsWork: boolean;
+  targetMonthlyIncome?: number; // Optional expected monthly BDT income for Day-1 hourly rate preview
+  hourlyRateTarget?: number; // Optional explicit target BDT/hr rate
 }
 
 export interface IncomeRecord {
