@@ -1,49 +1,131 @@
+
 name: Build Native APK (v3.0.0)
 
 on:
   push:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
+
   pull_request:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
+
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
+    name: Build SHOP TIME MASTER APK
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
+
+      # 1. Checkout Repository
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      # 2. Setup Java 17
       - name: Set up Java JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK Licenses
-        run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses 2>/dev/null || true
+      # 3. Setup Android SDK
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Build Debug APK with Gradle
+      # 4. Accept Android SDK Licenses
+      - name: Accept Android SDK Licenses
         run: |
-          if [ -d "ShopTimeMaster" ]; then cd ShopTimeMaster; fi
-          if [ -d "android-studio-project" ]; then cd android-studio-project; fi
-          chmod +x gradlew || true
-          if [ ! -f "gradlew" ]; then
-            gradle wrapper --gradle-version 8.9
+          yes | sdkmanager --licenses > /dev/null || true
+
+      # 5. Detect Android Project Directory
+      - name: Detect Android Project
+        shell: bash
+        run: |
+          PROJECT_DIR=""
+
+          for DIR in \
+            "ShopTimeMaster/android-studio-project" \
+            "android-studio-project" \
+            "ShopTimeMaster" \
+            "."
+          do
+            if [ -f "$DIR/gradlew" ]; then
+              PROJECT_DIR="$DIR"
+              break
+            fi
+          done
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Gradle Wrapper not found!"
+            echo "Please commit gradlew and gradle/wrapper files."
+            exit 1
           fi
-          ./gradlew assembleDebug --no-daemon
 
-      - name: Copy & Rename Built APK
+          PROJECT_DIR="$(realpath "$PROJECT_DIR")"
+
+          echo "ANDROID_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Android project detected:"
+          echo "$PROJECT_DIR"
+
+      # 6. Prepare Gradle
+      - name: Prepare Gradle Wrapper
         run: |
-          if [ -d "ShopTimeMaster" ]; then cd ShopTimeMaster; fi
-          if [ -d "android-studio-project" ]; then cd android-studio-project; fi
-          mkdir -p dist-apk
-          cp app/build/outputs/apk/debug/*.apk dist-apk/SHOP-TIME-MASTER-v3.0.0-native.apk
+          cd "$ANDROID_PROJECT_DIR"
 
-      - name: Upload APK Artifact
+          chmod +x gradlew
+
+          if [ ! -f "gradle/wrapper/gradle-wrapper.properties" ]; then
+            echo "ERROR: Gradle wrapper properties missing!"
+            exit 1
+          fi
+
+          echo "Gradle wrapper ready."
+
+      # 7. Build Native Debug APK
+      - name: Build Debug APK
+        run: |
+          cd "$ANDROID_PROJECT_DIR"
+
+          ./gradlew assembleDebug \
+            --no-daemon \
+            --stacktrace
+
+      # 8. Verify and Rename APK
+      - name: Copy & Rename Built APK
+        shell: bash
+        run: |
+          APK_FILE=$(find "$ANDROID_PROJECT_DIR/app/build/outputs/apk/debug" \
+            -maxdepth 1 -type f -name "*.apk" \
+            -print -quit 2>/dev/null || true)
+
+          if [ -z "$APK_FILE" ]; then
+            echo "ERROR: APK generation failed!"
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/dist-apk"
+
+          cp "$APK_FILE" \
+            "$GITHUB_WORKSPACE/dist-apk/SHOP-TIME-MASTER-v3.0.0-native.apk"
+
+          echo "APK successfully generated!"
+
+          ls -lh "$GITHUB_WORKSPACE/dist-apk/"
+
+      # 9. Upload APK Artifact
+      - name: Upload Native APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: SHOP-TIME-MASTER-v3.0.0-native
-          path: '**/dist-apk/SHOP-TIME-MASTER-v3.0.0-native.apk'
+          path: dist-apk/SHOP-TIME-MASTER-v3.0.0-native.apk
+          if-no-files-found: error
+          retention-days: 30
