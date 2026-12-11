@@ -584,11 +584,34 @@ export default function App() {
     [dayMap, goalSettings, todayStr]
   );
 
+  const [trackerManualOutDate, setTrackerManualOutDate] = useState<string>(() => {
+    try {
+      return localStorage.getItem("stm_tracker_manual_out_date") || "";
+    } catch {
+      return "";
+    }
+  });
+  const trackerManualOutPaused = Boolean(!activeSession && trackerManualOutDate === todayStr);
+
   const geofenceState = useGeofenceTracker({
     shop,
     prefs,
     activeSession,
     notificationSettings: notifications,
+    manualCheckoutPaused: trackerManualOutPaused,
+    onResumeAutoCheckIn: () => {
+      try {
+        localStorage.removeItem("stm_tracker_manual_out_date");
+      } catch {
+        // ignore
+      }
+      setTrackerManualOutDate("");
+      showToast(
+        prefs.language === "bn"
+          ? "অটো Check-In আবার সক্রিয় হয়েছে।"
+          : "Auto Check-In re-enabled."
+      );
+    },
     onTriggerAutoCheckIn: async () => {
       try {
         await performCheckIn({
@@ -701,6 +724,12 @@ export default function App() {
         shopId: shop?.id ?? "default_shop",
         source: "MANUAL",
       });
+      try {
+        localStorage.removeItem("stm_tracker_manual_out_date");
+      } catch {
+        // ignore
+      }
+      setTrackerManualOutDate("");
       await loadAllData();
       const msg = prefs.language === "bn" ? "দোকানে Check In সফল হয়েছে।" : "Checked In to shop.";
       showToast(msg);
@@ -736,12 +765,18 @@ export default function App() {
       notes,
       startOutsidePeriod: true,
     });
+    try {
+      localStorage.setItem("stm_tracker_manual_out_date", todayStr);
+    } catch {
+      // ignore
+    }
+    setTrackerManualOutDate(todayStr);
     setExitModalMode(null);
     await loadAllData();
     showToast(
       prefs.language === "bn"
-        ? "প্রস্থান রেকর্ড হয়েছে। বাইরে কাটানো সময় ট্র্যাক হচ্ছে।"
-        : "Checked out. Outside time is now being tracked."
+        ? "ম্যানুয়াল Check Out সম্পন্ন — অটো Check-In সাময়িকভাবে বন্ধ আছে।"
+        : "Checked out manually — Auto Check-In paused for outside work."
     );
   };
 

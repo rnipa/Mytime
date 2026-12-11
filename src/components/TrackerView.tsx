@@ -517,6 +517,23 @@ export const TrackerView: React.FC<{
             </div>
           )}
 
+          {geofenceState.manualCheckoutPaused && (
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-500">
+              <span>
+                {lang === "bn"
+                  ? "ম্যানুয়াল Check-Out-এর পর আজকের জন্য অটো Check-In স্থগিত আছে (বাইরে কাজ করলে ভুল Check-In হবে না)।"
+                  : "Auto Check-In is paused after manual Check-Out today so outside work won't false-trigger."}
+              </span>
+              <button
+                type="button"
+                onClick={() => geofenceState.resumeAutoCheckIn()}
+                className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-semibold hover:bg-amber-400"
+              >
+                {lang === "bn" ? "পুনরায় চালু করুন" : "Resume Auto"}
+              </button>
+            </div>
+          )}
+
           {geofenceState.accuracyWarning && (
             <p className="text-xs text-amber-500">{geofenceState.accuracyWarning}</p>
           )}

@@ -635,9 +635,7 @@ async function pushEmployeeActionToCloudImpl(
       existing.data().status === "ACTIVE" &&
       log.updatedAt > (Number(existing.data().updatedAtMs) || 0)
     ) {
-      await updateDoc(lRef, {
-        checkOutMs: log.checkOutMs ?? Date.now(),
-        checkOutSource: log.checkOutSource ?? "MANUAL",
+      const attPatch: Record<string, unknown> = {
         status: log.status,
         breakMinutes: log.breakMinutes,
         lateMinutes: log.lateMinutes,
@@ -646,7 +644,16 @@ async function pushEmployeeActionToCloudImpl(
         notes: clamp(log.notes, 400),
         updatedAtMs: log.updatedAt,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (log.status !== "ACTIVE" || log.checkOutMs != null) {
+        attPatch.checkOutMs = log.checkOutMs ?? Date.now();
+        attPatch.checkOutSource = log.checkOutSource ?? "MANUAL";
+      }
+      await runFs(
+        OperationType.UPDATE,
+        `v3Shops/${shopId}/attendance/${lid}`,
+        () => updateDoc(lRef, attPatch)
+      );
       tracker.attendance[lid] = log.updatedAt;
     }
   }

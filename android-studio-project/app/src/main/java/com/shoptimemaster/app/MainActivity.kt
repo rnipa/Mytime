@@ -1,160 +1,230 @@
 package com.shoptimemaster.app
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.webkit.GeolocationPermissions
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
-import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.currentBackStackEntryAsState
-import androidx.navigation.compose.rememberNavController
-import com.shoptimemaster.app.ui.navigation.Screen
-import com.shoptimemaster.app.ui.screens.*
-import com.shoptimemaster.app.ui.theme.ShopTimeMasterTheme
-import com.shoptimemaster.app.ui.viewmodel.MainViewModel
-import dagger.hilt.android.AndroidEntryPoint
+import androidx.activity.OnBackPressedCallback
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import org.json.JSONObject
 
-@AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+
+    private lateinit var webView: WebView
+    private var assetServer: LoopbackAssetServer? = null
+    private var pendingGoogleTokensJson: String = ""
+    private var pageFinished = false
+
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        setContent {
-            val viewModel: MainViewModel = hiltViewModel()
-            val state by viewModel.uiState.collectAsState()
-            var showExitSheet by remember { mutableStateOf(false) }
-            var showManualDialog by remember { mutableStateOf(false) }
-            val isBn = state.prefs.language == "bn"
 
-            ShopTimeMasterTheme(darkTheme = state.prefs.darkTheme) {
-                if (!state.prefs.onboardingDone) {
-                    OnboardingSetupScreen(
-                        state = state,
-                        onToggleLanguage = { viewModel.toggleLanguage(it) },
-                        onSaveShop = { name, addr, lat, lng, rad, gps ->
-                            viewModel.saveShop(name, addr, lat, lng, rad, gps)
-                        }
-                    )
-                } else {
-                    val navController = rememberNavController()
-                    val backStack by navController.currentBackStackEntryAsState()
-                    val currentRoute = backStack?.destination?.route ?: Screen.Home.route
+        ShopLocationService.ensureChannels(this)
+        handleAuthDeepLink(intent)
+        requestStartupPermissions()
 
-                    Scaffold(
-                        bottomBar = {
-                            NavigationBar {
-                                NavigationBarItem(
-                                    selected = currentRoute == Screen.Home.route,
-                                    onClick = { navController.navigate(Screen.Home.route) { launchSingleTop = true } },
-                                    icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                                    label = { Text(if (isBn) "হোম" else "Home") }
-                                )
-                                NavigationBarItem(
-                                    selected = currentRoute == Screen.Tracker.route,
-                                    onClick = { navController.navigate(Screen.Tracker.route) { launchSingleTop = true } },
-                                    icon = { Icon(Icons.Default.Schedule, contentDescription = null) },
-                                    label = { Text(if (isBn) "ট্র্যাকার" else "Tracker") }
-                                )
-                                NavigationBarItem(
-                                    selected = currentRoute == Screen.History.route,
-                                    onClick = { navController.navigate(Screen.History.route) { launchSingleTop = true } },
-                                    icon = { Icon(Icons.Default.History, contentDescription = null) },
-                                    label = { Text(if (isBn) "ইতিহাস" else "History") }
-                                )
-                                NavigationBarItem(
-                                    selected = currentRoute == Screen.Analytics.route,
-                                    onClick = { navController.navigate(Screen.Analytics.route) { launchSingleTop = true } },
-                                    icon = { Icon(Icons.Default.BarChart, contentDescription = null) },
-                                    label = { Text(if (isBn) "বিশ্লেষণ" else "Analytics") }
-                                )
-                                NavigationBarItem(
-                                    selected = currentRoute == Screen.Settings.route,
-                                    onClick = { navController.navigate(Screen.Settings.route) { launchSingleTop = true } },
-                                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                                    label = { Text(if (isBn) "সেটিংস" else "Settings") }
-                                )
-                            }
-                        }
-                    ) { innerPadding ->
-                        NavHost(
-                            navController = navController,
-                            startDestination = Screen.Home.route,
-                            modifier = Modifier.padding(innerPadding)
-                        ) {
-                            composable(Screen.Home.route) {
-                                DashboardScreen(
-                                    state = state,
-                                    onCheckIn = { viewModel.checkIn("MANUAL") },
-                                    onOpenExitSheet = { showExitSheet = true },
-                                    onOpenManualDialog = { showManualDialog = true },
-                                    onNavigateTracker = { navController.navigate(Screen.Tracker.route) }
-                                )
-                            }
-                            composable(Screen.Tracker.route) {
-                                TrackerScreen(
-                                    state = state,
-                                    onCheckIn = { viewModel.checkIn("MANUAL") },
-                                    onOpenExitSheet = { showExitSheet = true },
-                                    onTogglePauseGps = { viewModel.togglePauseGps() },
-                                    onConfirmEvent = { viewModel.confirmLocationEvent(it) },
-                                    onDismissEvent = { viewModel.dismissLocationEvent(it) },
-                                    onResolveRecovery = { rs, outMs -> viewModel.resolveRecoverySession(rs, outMs) }
-                                )
-                            }
-                            composable(Screen.History.route) {
-                                HistoryAndJournalScreen(
-                                    state = state,
-                                    onDeleteSession = { viewModel.deleteSession(it) },
-                                    onSaveJournal = { d, c, p, pr, t -> viewModel.saveJournal(d, c, p, pr, t) }
-                                )
-                            }
-                            composable(Screen.Analytics.route) {
-                                AnalyticsScreen(
-                                    state = state,
-                                    onSaveIncome = { m, r, cg, ex, ot, cf -> viewModel.saveIncome(m, r, cg, ex, ot, cf) },
-                                    onSaveGoals = { dy, wk, mo, s, e, ln, rs -> viewModel.saveGoals(dy, wk, mo, s, e, ln, rs) }
-                                )
-                            }
-                            composable(Screen.Settings.route) {
-                                SettingsScreen(
-                                    state = state,
-                                    onToggleLanguage = { viewModel.toggleLanguage(it) },
-                                    onToggleNumerals = { viewModel.toggleBengaliNumerals(it) },
-                                    onToggleTheme = { viewModel.toggleTheme(it) },
-                                    onWipeAll = { viewModel.wipeAllData() }
-                                )
-                            }
-                        }
-                    }
+        val server = LoopbackAssetServer(assets, "www")
+        val port = server.start()
+        assetServer = server
 
-                    if (showExitSheet) {
-                        ExitReasonSheet(
-                            state = state,
-                            onDismiss = { showExitSheet = false },
-                            onConfirm = { reasonId, note ->
-                                viewModel.checkOut(reasonId, note)
-                                showExitSheet = false
-                            },
-                            onAddCustomReason = { name, isBus -> viewModel.addCustomReason(name, isBus) }
+        webView = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.setGeolocationEnabled(true)
+            settings.allowFileAccess = true
+            settings.allowContentAccess = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
+            settings.mediaPlaybackRequiresUserGesture = false
+
+            addJavascriptInterface(
+                AndroidBridge(
+                    activity = this@MainActivity,
+                    pendingGoogleTokensProvider = { pendingGoogleTokensJson },
+                    pendingGoogleTokensConsumer = { pendingGoogleTokensJson = "" }
+                ),
+                "AndroidBridge"
+            )
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onGeolocationPermissionsShowOrigin(
+                    origin: String?,
+                    callback: GeolocationPermissions.Callback?
+                ) {
+                    val hasLoc = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+
+                    if (!hasLoc) {
+                        ActivityCompat.requestPermissions(
+                            this@MainActivity,
+                            arrayOf(
+                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                Manifest.permission.ACCESS_COARSE_LOCATION
+                            ),
+                            1001
                         )
                     }
-
-                    if (showManualDialog) {
-                        ManualSessionDialog(
-                            isBn = isBn,
-                            onDismiss = { showManualDialog = false },
-                            onSave = { startMs, endMs, note -> viewModel.addManualSession(startMs, endMs, note) }
-                        )
-                    }
+                    callback?.invoke(origin, true, false)
                 }
             }
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    if (uri.scheme == "shoptimemaster") {
+                        handleAuthUri(uri)
+                        return true
+                    }
+                    val host = uri.host ?: ""
+                    if (host == "127.0.0.1" || host == "localhost") {
+                        return false
+                    }
+                    return try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    pageFinished = true
+                    flushPendingTokensToJs()
+                }
+            }
+
+            setDownloadListener { url, _, _, _, _ ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        setContentView(webView)
+        webView.loadUrl("http://127.0.0.1:$port/")
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (::webView.isInitialized && webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAuthDeepLink(intent)
+    }
+
+    override fun onDestroy() {
+        if (::webView.isInitialized) {
+            webView.destroy()
+        }
+        assetServer?.stop()
+        assetServer = null
+        super.onDestroy()
+    }
+
+    private fun requestStartupPermissions() {
+        val needed = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needed.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, needed.toTypedArray(), 1001)
+        }
+    }
+
+    private fun handleAuthDeepLink(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme == "shoptimemaster" && uri.host == "auth") {
+            handleAuthUri(uri)
+        }
+    }
+
+    private fun handleAuthUri(uri: Uri) {
+        val params = linkedMapOf<String, String>()
+        val fragment = uri.encodedFragment ?: ""
+        val query = uri.encodedQuery ?: ""
+        for (rawPart in listOf(query, fragment)) {
+            if (rawPart.isEmpty()) continue
+            for (pair in rawPart.split("&")) {
+                val eq = pair.indexOf("=")
+                if (eq > 0) {
+                    val k = Uri.decode(pair.substring(0, eq))
+                    val v = Uri.decode(pair.substring(eq + 1))
+                    params[k] = v
+                }
+            }
+        }
+        val idToken = params["id_token"] ?: ""
+        val accessToken = params["access_token"] ?: ""
+        if (idToken.isEmpty() && accessToken.isEmpty()) return
+
+        pendingGoogleTokensJson = JSONObject().apply {
+            put("idToken", idToken)
+            put("accessToken", accessToken)
+        }.toString()
+
+        if (pageFinished) {
+            flushPendingTokensToJs()
+        }
+    }
+
+    private fun flushPendingTokensToJs() {
+        if (pendingGoogleTokensJson.isEmpty() || !::webView.isInitialized) return
+        val obj = try {
+            JSONObject(pendingGoogleTokensJson)
+        } catch (_: Exception) {
+            return
+        }
+        val idQuoted = JSONObject.quote(obj.optString("idToken", ""))
+        val accessQuoted = JSONObject.quote(obj.optString("accessToken", ""))
+        webView.post {
+            webView.evaluateJavascript(
+                "if (window.__stmReceiveNativeGoogleTokens) { window.__stmReceiveNativeGoogleTokens($idQuoted, $accessQuoted); }",
+                null
+            )
         }
     }
 }

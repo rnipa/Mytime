@@ -24,10 +24,13 @@ export interface GeofenceState {
   errorMessage: string | null;
   accuracyWarning: string | null;
   refreshing: boolean;
+  manualCheckoutPaused: boolean;
   refreshGpsNow: () => void;
+  resumeAutoCheckIn: () => void;
 }
 
 const MAX_ACCEPTABLE_ACCURACY_M = 300;
+const MAX_PASSIVE_ENTER_ACCURACY_M = 65;
 const TRANSITION_COOLDOWN_MS = 15000;
 
 export function sendBrowserNotification(
@@ -51,11 +54,13 @@ export function useGeofenceTracker(params: {
   prefs: AppPreferences;
   activeSession: TimeSession | null;
   notificationSettings: NotificationSetting[];
+  manualCheckoutPaused?: boolean;
+  onResumeAutoCheckIn?: () => void;
   onTriggerAutoCheckIn: (event: LocationEvent) => Promise<void>;
   onTriggerAutoCheckOut: (event: LocationEvent) => Promise<void>;
   onNewPendingEvent: () => Promise<void>;
 }) {
-  const [state, setState] = useState<Omit<GeofenceState, "refreshGpsNow">>({
+  const [state, setState] = useState<Omit<GeofenceState, "refreshGpsNow" | "manualCheckoutPaused" | "resumeAutoCheckIn">>({
     permissionStatus:
       typeof navigator !== "undefined" && "geolocation" in navigator ? "prompt" : "unsupported",
     currentDistanceMeters: null,
@@ -110,7 +115,13 @@ export function useGeofenceTracker(params: {
     if (noisy) return;
 
     const desiredTransition: "ENTER" | "EXIT" | null =
-      isInside && !hasActive ? "ENTER" : !isInside && hasActive ? "EXIT" : null;
+      isInside && !hasActive
+        ? latest.manualCheckoutPaused || accuracy > MAX_PASSIVE_ENTER_ACCURACY_M
+          ? null
+          : "ENTER"
+        : !isInside && hasActive
+          ? "EXIT"
+          : null;
 
     if (!desiredTransition) {
       if (pendingTimerRef.current) {
@@ -150,7 +161,7 @@ export function useGeofenceTracker(params: {
 
         // Re-verify session state right before committing
         const stillNeedsTransition =
-          (desiredTransition === "ENTER" && !current.activeSession) ||
+          (desiredTransition === "ENTER" && !current.activeSession && !current.manualCheckoutPaused) ||
           (desiredTransition === "EXIT" && Boolean(current.activeSession));
 
         if (!stillNeedsTransition || !current.prefs.gpsEnabled || current.prefs.gpsPaused) {
@@ -348,8 +359,14 @@ export function useGeofenceTracker(params: {
     processPosition,
   ]);
 
+  const resumeAutoCheckIn = useCallback(() => {
+    paramsRef.current.onResumeAutoCheckIn?.();
+  }, []);
+
   return {
     ...state,
+    manualCheckoutPaused: Boolean(params.manualCheckoutPaused),
     refreshGpsNow,
+    resumeAutoCheckIn,
   };
 }

@@ -39,6 +39,7 @@ import {
   closeShopByEmployeeApi,
   employeeAutoAttendanceApi,
   employeeClockToggleApi,
+  recordEmployeeHeartbeatApi,
   sendSosEmployeeApi,
   submitEmployeeRequestApi,
 } from "../services/teamApi";
@@ -55,11 +56,15 @@ import {
   haversineDistanceMeters,
 } from "../utils/dhakaTime";
 import {
+  consumeNativeBackgroundEvents,
   dismissMultipleNoticeIds,
   dismissNoticeId,
   getDismissedNoticeIds,
+  getNativeBackgroundStatus,
   getSystemNotificationPermission,
+  requestNativeBackgroundSetup,
   requestSystemNotificationPermission,
+  syncDutyForegroundService,
   triggerSystemNotification,
 } from "../utils/notifications";
 import {
@@ -145,6 +150,24 @@ export const EmployeeWorkspace: React.FC<EmployeeWorkspaceProps> = ({
   const [autoWatchEnabled, setAutoWatchEnabled] = useState(() =>
     Boolean(shop.autoGeofenceEnabled && shop.latitude !== null && shop.longitude !== null)
   );
+  const [nativeBgStatus, setNativeBgStatus] = useState(() => getNativeBackgroundStatus());
+  const manualOutStorageKey = `stm_manual_out_pause_${shop.id}_${currentUser.id}`;
+  const manualOutResumeKey = `stm_manual_out_resumed_${shop.id}_${currentUser.id}`;
+  const [manualOutResumedAtMs, setManualOutResumedAtMs] = useState<number>(() => {
+    try {
+      const raw = Number(localStorage.getItem(`stm_manual_out_resumed_${shop.id}_${currentUser.id}`) || 0);
+      return Number.isFinite(raw) ? raw : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [localManualOutDate, setLocalManualOutDate] = useState<string>(() => {
+    try {
+      return localStorage.getItem(`stm_manual_out_pause_${shop.id}_${currentUser.id}`) || "";
+    } catch {
+      return "";
+    }
+  });
 
   // Raise Request Form
   const [reqType, setReqType] = useState<RequestType>("LEAVE");
@@ -588,16 +611,29 @@ export const EmployeeWorkspace: React.FC<EmployeeWorkspaceProps> = ({
             updatedAt: Date.now(),
           });
 
-          if (triggerServerAction) {
+          const effRadius = Math.max(5, shop.geofenceRadius || 15);
+          const exitBuf = Math.min(12, Math.max(4, Math.round(effRadius * 0.5)));
+          const autoAction: "AUTO_CHECKIN" | "AUTO_CHECKOUT" | undefined =
+            triggerServerAction ??
+            (autoWatchEnabled &&
+            shop.autoGeofenceEnabled &&
+            acc <= 120 &&
+            dist !== null &&
+            activeSessionRef.current &&
+            dist > effRadius + exitBuf
+              ? "AUTO_CHECKOUT"
+              : undefined);
+
+          if (autoAction) {
             try {
               const res = await employeeAutoAttendanceApi(token, {
-                action: triggerServerAction,
+                action: autoAction,
                 latitude: lat,
                 longitude: lng,
                 accuracy: acc,
               });
               const msg =
-                triggerServerAction === "AUTO_CHECKIN"
+                autoAction === "AUTO_CHECKIN"
                   ? lang === "bn"
                     ? `জিওফেন্স (${res.distanceMeters}m) দিয়ে অটো Check-In সম্পন্ন!`
                     : `GPS Check-In recorded (${res.distanceMeters}m from shop)!`
@@ -607,7 +643,7 @@ export const EmployeeWorkspace: React.FC<EmployeeWorkspaceProps> = ({
               onToast(msg);
               void triggerSystemNotification({
                 title:
-                  triggerServerAction === "AUTO_CHECKIN"
+                  autoAction === "AUTO_CHECKIN"
                     ? lang === "bn"
                       ? "দোকানে প্রবেশ — অটো Check-In"
                       : "Entered Shop — Auto Check-In"
@@ -615,17 +651,19 @@ export const EmployeeWorkspace: React.FC<EmployeeWorkspaceProps> = ({
                       ? "দোকান থেকে প্রস্থান — অটো Check-Out"
                       : "Left Shop — Auto Check-Out",
                 body: msg,
-                type: triggerServerAction === "AUTO_CHECKIN" ? "GPS_ARRIVAL" : "GPS_DEPARTURE",
-                severity: triggerServerAction === "AUTO_CHECKIN" ? "success" : "warning",
+                type: autoAction === "AUTO_CHECKIN" ? "GPS_ARRIVAL" : "GPS_DEPARTURE",
+                severity: autoAction === "AUTO_CHECKIN" ? "success" : "warning",
                 force: true,
               });
               await onRefresh();
             } catch (err) {
-              const msg = err instanceof Error ? err.message : "GPS verification failed";
-              setGpsError(msg);
-              onToast(msg);
+              if (triggerServerAction) {
+                const msg = err instanceof Error ? err.message : "GPS verification failed";
+                setGpsError(msg);
+                onToast(msg);
+              }
             } finally {
-              setBusy(false);
+              if (triggerServerAction) setBusy(false);
             }
           }
         },
@@ -639,7 +677,24 @@ export const EmployeeWorkspace: React.FC<EmployeeWorkspaceProps> = ({
         { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 }
       );
     },
-    [shop.latitude, shop.longitude, token, lang, onRefresh, onToast]
+    [shop.latitude, shop.longitude, shop.geofenceRadius, shop.autoGeofenceEnabled, autoWatchEnabled, token, lang, onRefresh, onToast]
+  );
+
+  const todayDhakaDate = getDhakaDateParts(nowMs).dateStr;
+  const latestCompletedTodayManual = useMemo(() => {
+    const latest = attendanceLogs
+      .filter((l) => l.status !== "REJECTED")
+      .sort((a, b) => (b.checkOutMs ?? b.checkInMs) - (a.checkOutMs ?? a.checkInMs))[0];
+    if (!latest || latest.status === "ACTIVE" || !latest.checkOutMs) return null;
+    if (latest.checkOutSource !== "MANUAL") return null;
+    return getDhakaDateParts(latest.checkOutMs).dateStr === todayDhakaDate ? latest : null;
+  }, [attendanceLogs, todayDhakaDate]);
+
+  const manualCheckoutPaused = Boolean(
+    !activeSession &&
+      (localManualOutDate === todayDhakaDate ||
+        (latestCompletedTodayManual &&
+          (latestCompletedTodayManual.checkOutMs ?? 0) > manualOutResumedAtMs))
   );
 
   // Foreground geofence watcher when enabled & shop configured (5m+ small-shop accurate hysteresis)
@@ -662,55 +717,60 @@ export const EmployeeWorkspace: React.FC<EmployeeWorkspaceProps> = ({
         );
         setGpsStatus({ lat, lng, accuracy: acc, distanceMeters: dist, updatedAt: Date.now() });
 
-        if (acc <= 120) {
-          if (!activeSession && dist <= effRadius) {
-            try {
-              await employeeAutoAttendanceApi(token, {
-                action: "AUTO_CHECKIN",
-                latitude: lat,
-                longitude: lng,
-                accuracy: acc,
-              });
-              const msg =
-                lang === "bn"
-                  ? `দোকানের সীমানায় প্রবেশ (${dist}m) — অটো Check-In সম্পন্ন!`
-                  : `Entered shop geofence (${dist}m) — Auto Checked In!`;
-              onToast(msg);
-              void triggerSystemNotification({
-                title: lang === "bn" ? "দোকানে প্রবেশ — অটো Check-In" : "Entered Shop Geofence",
-                body: msg,
-                type: "GPS_ARRIVAL",
-                severity: "success",
-                force: true,
-              });
-              await onRefresh();
-            } catch {
-              // ignore transient throttle/duplicate
-            }
-          } else if (activeSession && dist > effRadius + exitBuf) {
-            try {
-              await employeeAutoAttendanceApi(token, {
-                action: "AUTO_CHECKOUT",
-                latitude: lat,
-                longitude: lng,
-                accuracy: acc,
-              });
-              const msg =
-                lang === "bn"
-                  ? `দোকান থেকে প্রস্থান (${dist}m) — অটো Check-Out সম্পন্ন!`
-                  : `Left shop geofence (${dist}m) — Auto Checked Out!`;
-              onToast(msg);
-              void triggerSystemNotification({
-                title: lang === "bn" ? "দোকান থেকে প্রস্থান — অটো Check-Out" : "Left Shop Geofence",
-                body: msg,
-                type: "GPS_DEPARTURE",
-                severity: "warning",
-                force: true,
-              });
-              await onRefresh();
-            } catch {
-              // ignore
-            }
+        if (!activeSession && !manualCheckoutPaused && acc <= 65 && dist <= effRadius) {
+          try {
+            const allowAfterManualOut =
+              !latestCompletedTodayManual ||
+              manualOutResumedAtMs > (latestCompletedTodayManual.checkOutMs ?? 0);
+            await employeeAutoAttendanceApi(token, {
+              action: "AUTO_CHECKIN",
+              latitude: lat,
+              longitude: lng,
+              accuracy: acc,
+              passive: true,
+              allowAfterManualOut,
+            });
+            const msg =
+              lang === "bn"
+                ? `দোকানের সীমানায় প্রবেশ (${dist}m) — অটো Check-In সম্পন্ন!`
+                : `Entered shop geofence (${dist}m) — Auto Checked In!`;
+            onToast(msg);
+            void triggerSystemNotification({
+              title: lang === "bn" ? "দোকানে প্রবেশ — অটো Check-In" : "Entered Shop Geofence",
+              body: msg,
+              type: "GPS_ARRIVAL",
+              severity: "success",
+              force: true,
+            });
+            await onRefresh();
+            void syncToCloudNow().catch(() => undefined);
+          } catch {
+            // ignore transient throttle/duplicate/manual-out pause
+          }
+        } else if (activeSession && acc <= 120 && dist > effRadius + exitBuf) {
+          try {
+            await employeeAutoAttendanceApi(token, {
+              action: "AUTO_CHECKOUT",
+              latitude: lat,
+              longitude: lng,
+              accuracy: acc,
+            });
+            const msg =
+              lang === "bn"
+                ? `দোকান থেকে প্রস্থান (${dist}m) — অটো Check-Out সম্পন্ন!`
+                : `Left shop geofence (${dist}m) — Auto Checked Out!`;
+            onToast(msg);
+            void triggerSystemNotification({
+              title: lang === "bn" ? "দোকান থেকে প্রস্থান — অটো Check-Out" : "Left Shop Geofence",
+              body: msg,
+              type: "GPS_DEPARTURE",
+              severity: "warning",
+              force: true,
+            });
+            await onRefresh();
+            void syncToCloudNow().catch(() => undefined);
+          } catch {
+            // ignore
           }
         }
       },
@@ -718,19 +778,186 @@ export const EmployeeWorkspace: React.FC<EmployeeWorkspaceProps> = ({
       { enableHighAccuracy: true, maximumAge: 10000 }
     );
     return () => navigator.geolocation.clearWatch(watchId);
-  }, [autoWatchEnabled, shop.autoGeofenceEnabled, shop.latitude, shop.longitude, shop.geofenceRadius, activeSession, token, lang, onRefresh, onToast]);
+  }, [
+    autoWatchEnabled,
+    manualCheckoutPaused,
+    manualOutResumedAtMs,
+    latestCompletedTodayManual?.checkOutMs,
+    shop.autoGeofenceEnabled,
+    shop.latitude,
+    shop.longitude,
+    shop.geofenceRadius,
+    activeSession,
+    token,
+    lang,
+    onRefresh,
+    onToast,
+    syncToCloudNow,
+  ]);
+
+  // Native Foreground Service sync + 120s presence heartbeat + minimize/resume protection
+  const gpsStatusRef = useRef(gpsStatus);
+  gpsStatusRef.current = gpsStatus;
+  const activeSessionRef = useRef(activeSession);
+  activeSessionRef.current = activeSession;
+
+  const drainNativeEvents = useCallback(async () => {
+    const events = consumeNativeBackgroundEvents();
+    if (events.length === 0) return;
+    let processedAny = false;
+    for (const ev of events) {
+      try {
+        await employeeAutoAttendanceApi(token, {
+          action: ev.action,
+          latitude: ev.latitude,
+          longitude: ev.longitude,
+          accuracy: ev.accuracy,
+          eventTimestampMs: ev.timestampMs,
+        });
+        processedAny = true;
+      } catch {
+        // ignore if already checked out or out of state
+      }
+    }
+    if (processedAny) {
+      await onRefresh();
+      onToast(
+        lang === "bn"
+          ? "ব্যাকগ্রাউন্ড GPS প্রস্থান শনাক্ত হয়েছে — অটো Check-Out সম্পন্ন!"
+          : "Background GPS exit synced — Auto Checked Out!"
+      );
+    }
+  }, [token, onRefresh, onToast, lang]);
+
+  useEffect(() => {
+    void drainNativeEvents();
+  }, [drainNativeEvents]);
+
+  useEffect(() => {
+    syncDutyForegroundService({
+      active: Boolean(activeSession && shop.isOpen),
+      shopName: shop.name,
+      employeeName: currentUser.name,
+      checkInMs: activeSession?.checkInMs,
+      shopLat: shop.latitude,
+      shopLng: shop.longitude,
+      radiusMeters: shop.geofenceRadius,
+      statusText: activeSession
+        ? lang === "bn"
+          ? `${currentUser.name} · ডিউটি চলছে (${formatTimeDhaka(activeSession.checkInMs, lang, nf)} থেকে)`
+          : `${currentUser.name} · On duty since ${formatTimeDhaka(activeSession.checkInMs, lang, nf)}`
+        : undefined,
+    });
+  }, [
+    activeSession?.id,
+    activeSession?.checkInMs,
+    shop.isOpen,
+    shop.name,
+    shop.latitude,
+    shop.longitude,
+    shop.geofenceRadius,
+    currentUser.name,
+    lang,
+    nf,
+  ]);
+
+  useEffect(() => {
+    if (!activeSession) return;
+    const heartbeatTimer = window.setInterval(() => {
+      const dist = gpsStatusRef.current?.distanceMeters ?? undefined;
+      void recordEmployeeHeartbeatApi(
+        token,
+        typeof dist === "number" ? { distanceMeters: dist } : undefined
+      )
+        .then((res) => {
+          if (res.ok) return onRefresh();
+          return undefined;
+        })
+        .catch(() => undefined);
+    }, 120_000);
+    return () => window.clearInterval(heartbeatTimer);
+  }, [activeSession?.id, token, onRefresh]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      setNativeBgStatus(getNativeBackgroundStatus());
+      const curSession = activeSessionRef.current;
+      if (document.visibilityState === "hidden") {
+        if (curSession && !getNativeBackgroundStatus().hasService) {
+          void triggerSystemNotification({
+            title:
+              lang === "bn"
+                ? `🟢 ডিউটি চলছে — ${shop.name}`
+                : `🟢 Duty Active — ${shop.name}`,
+            body:
+              lang === "bn"
+                ? `শুরু: ${formatTimeDhaka(curSession.checkInMs, lang, nf)}। সঠিক হাজিরার জন্য অ্যাপ মিনিমাইজ রাখুন।`
+                : `Started ${formatTimeDhaka(curSession.checkInMs, lang, nf)}. Keep app minimized for GPS tracking.`,
+            type: "SYSTEM",
+            tag: "stm-duty-status",
+            severity: "info",
+            force: true,
+          });
+        }
+        return;
+      }
+
+      // Returned to foreground: drain native background exits, pulse heartbeat, and verify GPS
+      void drainNativeEvents();
+      if (curSession) {
+        void recordEmployeeHeartbeatApi(token).then(() => onRefresh()).catch(() => undefined);
+        if (autoWatchEnabled && shop.autoGeofenceEnabled && shop.latitude !== null && shop.longitude !== null) {
+          void runGpsCheck();
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [
+    shop.name,
+    shop.autoGeofenceEnabled,
+    shop.latitude,
+    shop.longitude,
+    autoWatchEnabled,
+    token,
+    lang,
+    nf,
+    drainNativeEvents,
+    onRefresh,
+    runGpsCheck,
+  ]);
 
   const handleClockToggle = async () => {
     setBusy(true);
     try {
       const res = await employeeClockToggleApi(token);
+      if (res.isCheckedIn) {
+        const ts = Date.now();
+        try {
+          localStorage.removeItem(manualOutStorageKey);
+          localStorage.setItem(manualOutResumeKey, String(ts));
+        } catch {
+          // ignore
+        }
+        setLocalManualOutDate("");
+        setManualOutResumedAtMs(ts);
+      } else {
+        const dStr = getDhakaDateParts(Date.now()).dateStr;
+        try {
+          localStorage.setItem(manualOutStorageKey, dStr);
+          localStorage.removeItem(manualOutResumeKey);
+        } catch {
+          // ignore
+        }
+        setLocalManualOutDate(dStr);
+      }
       const msg = res.isCheckedIn
         ? lang === "bn"
           ? "Check In সম্পন্ন হয়েছে!"
           : "Checked In!"
         : lang === "bn"
-          ? "Check Out সম্পন্ন হয়েছে!"
-          : "Checked Out!";
+          ? "ম্যানুয়াল Check Out সম্পন্ন — অটো Check-In সাময়িকভাবে বন্ধ রাখা হয়েছে।"
+          : "Checked Out manually — Auto Check-In paused for outside work.";
       onToast(msg);
       void triggerSystemNotification({
         title: res.isCheckedIn
@@ -1381,6 +1608,52 @@ export const EmployeeWorkspace: React.FC<EmployeeWorkspaceProps> = ({
                   ? lang === "bn" ? "অটো-ওয়াচ চালু" : "Auto-Watch ON"
                   : lang === "bn" ? "অটো-ওয়াচ চালু করুন" : "Enable Auto-Watch"}
               </button>
+
+              {manualCheckoutPaused && !activeSession && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ts = Date.now();
+                    try {
+                      localStorage.removeItem(manualOutStorageKey);
+                      localStorage.setItem(manualOutResumeKey, String(ts));
+                    } catch {
+                      // ignore
+                    }
+                    setLocalManualOutDate("");
+                    setManualOutResumedAtMs(ts);
+                    onToast(
+                      lang === "bn"
+                        ? "অটো Check-In আবার সক্রিয় হয়েছে।"
+                        : "Auto Check-In re-enabled."
+                    );
+                  }}
+                  className="min-h-[42px] px-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>
+                    {lang === "bn" ? "অটো Check-In পুনরায় চালু" : "Resume Auto Check-In"}
+                  </span>
+                </button>
+              )}
+
+              {nativeBgStatus.hasService && (!nativeBgStatus.hasBgLocation || !nativeBgStatus.batteryUnrestricted) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    requestNativeBackgroundSetup();
+                    window.setTimeout(() => setNativeBgStatus(getNativeBackgroundStatus()), 1200);
+                  }}
+                  className="min-h-[42px] px-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <ShieldAlert className="w-3.5 h-3.5" />
+                  <span>
+                    {lang === "bn"
+                      ? "ব্যাকগ্রাউন্ড ও ব্যাটারি অনুমতি দিন"
+                      : "Enable Background & Battery"}
+                  </span>
+                </button>
+              )}
             </div>
           )}
         </section>

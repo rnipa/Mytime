@@ -80,7 +80,13 @@ function collectFilesRecursively(dirPath: string, baseDir: string): string[] {
   const entries = fs.readdirSync(dirPath, { withFileTypes: true });
   const files: string[] = [];
   for (const entry of entries) {
-    if (entry.name === ".gradle" || entry.name === "build" || entry.name === ".idea" || entry.name === ".apk-signing") {
+    if (
+      entry.name === ".gradle" ||
+      entry.name === "build" ||
+      entry.name === ".idea" ||
+      entry.name === ".apk-signing" ||
+      entry.name === "prebuilt"
+    ) {
       continue;
     }
     const fullPath = path.join(dirPath, entry.name);
@@ -705,6 +711,25 @@ async function startServer() {
       } else {
         shop.lastClosedAt = now;
         shop.lastClosedByName = admin.name;
+        for (const log of db.attendanceLogs) {
+          if (log.shopId !== shopId || log.status !== "ACTIVE") continue;
+          const emp = db.users.find((u) => u.id === log.employeeId && u.shopId === shopId);
+          const outMs = Math.max(now, log.checkInMs + 1000);
+          if (emp) {
+            const m = evaluateAttendanceMetrics(emp, shop, log.checkInMs, outMs);
+            log.breakMinutes = m.breakMinutes;
+            log.lateMinutes = m.lateMinutes;
+            log.earlyLeaveMinutes = m.earlyLeaveMinutes;
+            log.overtimeMinutes = m.overtimeMinutes;
+            emp.isCheckedIn = false;
+            emp.updatedAt = now;
+          }
+          log.checkOutMs = outMs;
+          log.checkOutSource = "ADMIN_OVERRIDE";
+          log.status = "COMPLETED";
+          log.notes = `${log.notes ? `${log.notes} · ` : ""}Auto Check-Out (দোকান বন্ধ: ${admin.name})`;
+          log.updatedAt = now;
+        }
         recordShopEvent(db, shopId, {
           action: "CLOSED",
           timestamp: now,
@@ -1200,6 +1225,55 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.post("/api/v2/admin/attendance/:id/close-stale", requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const { uid, shopId } = req.authPayload!;
+    const logId = req.params.id;
+    const atLastSeen = Boolean(req.body?.atLastSeen ?? true);
+    const db = loadDb();
+    const shop = db.shops.find((s) => s.id === shopId);
+    const admin = db.users.find((u) => u.id === uid && u.shopId === shopId);
+    const log = db.attendanceLogs.find((l) => l.id === logId && l.shopId === shopId);
+    if (!shop || !admin || !log || log.status !== "ACTIVE") {
+      res.json({ ok: false });
+      return;
+    }
+    const now = Date.now();
+    const targetOut = atLastSeen
+      ? Math.max(log.checkInMs + 1000, Math.min(now, log.updatedAt || log.checkInMs + 1000))
+      : now;
+    const emp = db.users.find((u) => u.id === log.employeeId && u.shopId === shopId);
+    if (emp) {
+      const m = evaluateAttendanceMetrics(emp, shop, log.checkInMs, targetOut);
+      log.breakMinutes = m.breakMinutes;
+      log.lateMinutes = m.lateMinutes;
+      log.earlyLeaveMinutes = m.earlyLeaveMinutes;
+      log.overtimeMinutes = m.overtimeMinutes;
+      emp.isCheckedIn = false;
+      emp.updatedAt = now;
+    }
+    log.checkOutMs = targetOut;
+    log.checkOutSource = "ADMIN_OVERRIDE";
+    log.status = "COMPLETED";
+    log.notes = `${log.notes ? `${log.notes} · ` : ""}${
+      atLastSeen ? "মালিক কর্তৃক শেষ অ্যাক্টিভ সময়ে ক্লোজ" : "মালিক কর্তৃক ক্লোজ"
+    }`;
+    log.updatedAt = now;
+    recordAudit(
+      db,
+      {
+        action: "STALE_SHIFT_CLOSED",
+        actorId: admin.id,
+        actorName: admin.name,
+        actorRole: "ADMIN",
+        targetName: log.employeeName,
+        detail: `${admin.name} closed offline/stale shift for ${log.employeeName}`,
+      },
+      shopId
+    );
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
   app.post("/api/v2/admin/requests/:id/review", requireAuth, requireAdmin, (req: AuthedRequest, res) => {
     const { uid, shopId } = req.authPayload!;
     const reqId = req.params.id;
@@ -1576,6 +1650,31 @@ async function startServer() {
     );
 
     if (action === "AUTO_CHECKIN") {
+      if (body.passive) {
+        if (!shop.isOpen) {
+          res.status(409).json({ error: "Shop is currently CLOSED." });
+          return;
+        }
+        if (accuracy > 65) {
+          res.status(400).json({ error: `Passive GPS accuracy too weak (${Math.round(accuracy)}m).` });
+          return;
+        }
+        const todayStr = getDhakaDateStr(now);
+        const latestLog = db.attendanceLogs
+          .filter((l) => l.shopId === shopId && l.employeeId === user.id && l.status !== "REJECTED")
+          .sort((a, b) => (b.checkOutMs ?? b.checkInMs) - (a.checkOutMs ?? a.checkInMs))[0];
+        if (
+          !body.allowAfterManualOut &&
+          latestLog &&
+          latestLog.status !== "ACTIVE" &&
+          latestLog.checkOutMs &&
+          latestLog.checkOutSource === "MANUAL" &&
+          getDhakaDateStr(latestLog.checkOutMs) === todayStr
+        ) {
+          res.status(409).json({ error: "Auto Check-In paused after Manual Check-Out today." });
+          return;
+        }
+      }
       if (distanceMeters > radius) {
         res.status(403).json({
           error: `Outside shop geofence (${distanceMeters}m away, permitted ${radius}m).`,
@@ -1650,7 +1749,11 @@ async function startServer() {
       res.status(400).json({ error: "Still inside shop perimeter.", distanceMeters });
       return;
     }
-    const outMs = Math.max(now, activeLog.checkInMs + 1000);
+    const rawEvtMs =
+      typeof body.eventTimestampMs === "number" && Number.isFinite(body.eventTimestampMs)
+        ? Math.min(now, Math.max(activeLog.checkInMs + 1000, Math.round(body.eventTimestampMs)))
+        : now;
+    const outMs = Math.max(rawEvtMs, activeLog.checkInMs + 1000);
     const m = evaluateAttendanceMetrics(user, shop, activeLog.checkInMs, outMs);
     activeLog.checkOutMs = outMs;
     activeLog.checkOutSource = "GPS";
@@ -1688,6 +1791,26 @@ async function startServer() {
     );
     saveDb(db);
     res.json({ ok: true, isCheckedIn: false, distanceMeters });
+  });
+
+  app.post("/api/v2/employee/heartbeat", requireAuth, (req: AuthedRequest, res) => {
+    const { uid, shopId } = req.authPayload!;
+    const db = loadDb();
+    const activeLog = db.attendanceLogs.find(
+      (l) => l.shopId === shopId && l.employeeId === uid && l.status === "ACTIVE"
+    );
+    if (!activeLog) {
+      res.json({ ok: false, updatedAt: 0 });
+      return;
+    }
+    const now = Date.now();
+    activeLog.updatedAt = now;
+    const dist = Number(req.body?.distanceMeters);
+    if (Number.isFinite(dist)) {
+      activeLog.distanceMeters = Math.max(0, Math.round(dist));
+    }
+    saveDb(db);
+    res.json({ ok: true, updatedAt: now });
   });
 
   app.post("/api/v2/employee/requests", requireAuth, (req: AuthedRequest, res) => {

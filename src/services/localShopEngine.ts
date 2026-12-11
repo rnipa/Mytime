@@ -487,6 +487,165 @@ function evaluateAttendanceMetrics(
   };
 }
 
+function computeShiftEndGraceMs(
+  checkInMs: number,
+  shiftStart: string,
+  shiftEnd: string
+): number {
+  const startMins = parseHhmmToMinutes(shiftStart || "09:00");
+  const endMins = parseHhmmToMinutes(shiftEnd || "21:00");
+  const isOvernight = endMins <= startMins;
+  const inParts = getDhakaTimeParts(checkInMs);
+
+  let deltaMins = endMins - inParts.minuteOfDay;
+  if (isOvernight && deltaMins <= 0) {
+    deltaMins += 24 * 60;
+  }
+  // If checked in after scheduled end time (e.g. emergency late shift), allow 3h before auto-cap
+  if (deltaMins < -30) {
+    return checkInMs + 3 * 60 * 60 * 1000;
+  }
+  return checkInMs + Math.max(30, deltaMins + 30) * 60 * 1000;
+}
+
+function closeAllActiveOnShopClose(
+  db: LocalShopDatabase,
+  shop: ShopProfile,
+  now: number,
+  closedByName: string,
+  excludeEmployeeId?: string
+): number {
+  let closedCount = 0;
+  const closedNames: string[] = [];
+
+  for (const log of db.attendanceLogs) {
+    if (log.shopId !== shop.id || log.status !== "ACTIVE") continue;
+    if (excludeEmployeeId && log.employeeId === excludeEmployeeId) continue;
+
+    const u = db.users.find((usr) => usr.shopId === shop.id && usr.id === log.employeeId);
+    const outMs = Math.max(now, log.checkInMs + 1000);
+    if (u) {
+      const m = evaluateAttendanceMetrics(u, shop, log.checkInMs, outMs);
+      log.breakMinutes = m.breakMinutes;
+      log.lateMinutes = m.lateMinutes;
+      log.earlyLeaveMinutes = m.earlyLeaveMinutes;
+      log.overtimeMinutes = m.overtimeMinutes;
+      u.isCheckedIn = false;
+      u.updatedAt = now;
+    }
+    log.checkOutMs = outMs;
+    log.checkOutSource = "ADMIN_OVERRIDE";
+    log.status = "COMPLETED";
+    log.notes = `${log.notes ? `${log.notes} · ` : ""}Auto Check-Out (দোকান বন্ধ: ${closedByName})`;
+    log.updatedAt = now;
+    closedCount++;
+    closedNames.push(log.employeeName);
+  }
+
+  if (closedCount > 0) {
+    db.notices.push({
+      id: makeId("ntc"),
+      shopId: shop.id,
+      targetEmployeeId: "ADMINS",
+      senderId: shop.ownerId,
+      senderName: closedByName,
+      senderRole: "ADMIN",
+      category: "SHIFT",
+      title: `দোকান বন্ধ — ${closedCount} জন কর্মী অটো Check-Out`,
+      body: `দোকান বন্ধ হওয়ায় চলমান শিফট স্বয়ংক্রিয়ভাবে বন্ধ হয়েছে: ${closedNames.join(", ")}`,
+      createdAt: now,
+    });
+  }
+
+  return closedCount;
+}
+
+function runAutoShiftProtection(
+  db: LocalShopDatabase,
+  shop: ShopProfile,
+  nowMs: number
+): boolean {
+  let changed = false;
+  const autoClosedNames: string[] = [];
+
+  for (const log of db.attendanceLogs) {
+    if (log.shopId !== shop.id || log.status !== "ACTIVE") continue;
+    const u = db.users.find((usr) => usr.shopId === shop.id && usr.id === log.employeeId);
+
+    // 1. If shop is CLOSED and session was active before/at close
+    if (!shop.isOpen) {
+      const closeBoundary =
+        shop.lastClosedAt && shop.lastClosedAt >= log.checkInMs ? shop.lastClosedAt : nowMs;
+      const outMs = Math.max(log.checkInMs + 1000, Math.min(nowMs, closeBoundary));
+      if (u) {
+        const m = evaluateAttendanceMetrics(u, shop, log.checkInMs, outMs);
+        log.breakMinutes = m.breakMinutes;
+        log.lateMinutes = m.lateMinutes;
+        log.earlyLeaveMinutes = m.earlyLeaveMinutes;
+        log.overtimeMinutes = m.overtimeMinutes;
+        u.isCheckedIn = false;
+        u.updatedAt = nowMs;
+      }
+      log.checkOutMs = outMs;
+      log.checkOutSource = "ADMIN_OVERRIDE";
+      log.status = "COMPLETED";
+      log.notes = `${log.notes ? `${log.notes} · ` : ""}Auto Check-Out (দোকান বন্ধ অবস্থায় ছিল)`;
+      log.updatedAt = nowMs;
+      changed = true;
+      autoClosedNames.push(log.employeeName);
+      continue;
+    }
+
+    // 2. If scheduled shift end + 30m grace has passed
+    const shiftEndGraceMs = computeShiftEndGraceMs(
+      log.checkInMs,
+      u?.shiftStart || shop.preferredStart,
+      u?.shiftEnd || shop.preferredEnd
+    );
+    if (nowMs > shiftEndGraceMs) {
+      const outMs = Math.max(log.checkInMs + 1000, Math.min(nowMs, shiftEndGraceMs));
+      const staleGapMs = outMs - (log.updatedAt || log.checkInMs);
+      if (u) {
+        const m = evaluateAttendanceMetrics(u, shop, log.checkInMs, outMs);
+        log.breakMinutes = m.breakMinutes;
+        log.lateMinutes = m.lateMinutes;
+        log.earlyLeaveMinutes = m.earlyLeaveMinutes;
+        log.overtimeMinutes = m.overtimeMinutes;
+        u.isCheckedIn = false;
+        u.updatedAt = nowMs;
+      }
+      log.checkOutMs = outMs;
+      log.checkOutSource = "ADMIN_OVERRIDE";
+      log.status = "COMPLETED";
+      log.notes = `${log.notes ? `${log.notes} · ` : ""}${
+        staleGapMs > 30 * 60 * 1000
+          ? "অটো শিফট ক্লোজ (শিফট শেষ + অ্যাপ অফলাইন ছিল)"
+          : "অটো শিফট ক্লোজ (শিফট সময় শেষ)"
+      }`;
+      log.updatedAt = nowMs;
+      changed = true;
+      autoClosedNames.push(log.employeeName);
+    }
+  }
+
+  if (autoClosedNames.length > 0) {
+    db.notices.push({
+      id: makeId("ntc"),
+      shopId: shop.id,
+      targetEmployeeId: "ADMINS",
+      senderId: shop.ownerId,
+      senderName: shop.name,
+      senderRole: "ADMIN",
+      category: "SHIFT",
+      title: `অটো শিফট সুরক্ষা (${autoClosedNames.length} জন)`,
+      body: `শিফটের সময় শেষ বা দোকান বন্ধ থাকায় স্বয়ংক্রিয়ভাবে Check-Out করা হয়েছে: ${autoClosedNames.join(", ")}`,
+      createdAt: nowMs,
+    });
+  }
+
+  return changed;
+}
+
 function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371000;
   const toRad = (deg: number) => (deg * Math.PI) / 180;
@@ -1074,6 +1233,9 @@ export const localShopEngine = {
     }
 
     const nowMs = Date.now();
+    if (runAutoShiftProtection(db, shop, nowMs)) {
+      saveLocalDb(db);
+    }
 
     if (role === "ADMIN") {
       const rawUsers = db.users.filter((u) => u.shopId === shopId);
@@ -1232,6 +1394,7 @@ export const localShopEngine = {
       } else {
         shop.lastClosedAt = now;
         shop.lastClosedByName = admin.name;
+        closeAllActiveOnShopClose(db, shop, now, admin.name);
         recordShopEvent(db, shopId, {
           action: "CLOSED",
           timestamp: now,
@@ -2215,6 +2378,9 @@ export const localShopEngine = {
       latitude: number;
       longitude: number;
       accuracy: number;
+      eventTimestampMs?: number;
+      passive?: boolean;
+      allowAfterManualOut?: boolean;
     }
   ): { ok: boolean; isCheckedIn: boolean; distanceMeters: number; alreadyActive?: boolean } {
     const { uid, shopId } = verifyLocalToken(token);
@@ -2248,6 +2414,28 @@ export const localShopEngine = {
     );
 
     if (action === "AUTO_CHECKIN") {
+      if (input.passive) {
+        if (!shop.isOpen) {
+          throw new Error("Shop is currently CLOSED.");
+        }
+        if (accuracy > 65) {
+          throw new Error(`Passive GPS accuracy too weak (${Math.round(accuracy)}m) to avoid network drift.`);
+        }
+        const todayStr = getDhakaDateStr(now);
+        const latestLog = db.attendanceLogs
+          .filter((l) => l.shopId === shopId && l.employeeId === user.id && l.status !== "REJECTED")
+          .sort((a, b) => (b.checkOutMs ?? b.checkInMs) - (a.checkOutMs ?? a.checkInMs))[0];
+        if (
+          !input.allowAfterManualOut &&
+          latestLog &&
+          latestLog.status !== "ACTIVE" &&
+          latestLog.checkOutMs &&
+          latestLog.checkOutSource === "MANUAL" &&
+          getDhakaDateStr(latestLog.checkOutMs) === todayStr
+        ) {
+          throw new Error("Auto Check-In paused after Manual Check-Out today.");
+        }
+      }
       if (distanceMeters > radius) {
         throw new Error(`Outside shop geofence (${distanceMeters}m away, permitted ${radius}m).`);
       }
@@ -2313,7 +2501,11 @@ export const localShopEngine = {
     if (distanceMeters <= radius) {
       throw new Error("Still inside shop perimeter.");
     }
-    const outMs = Math.max(now, activeLog.checkInMs + 1000);
+    const rawEvtMs =
+      typeof input.eventTimestampMs === "number" && Number.isFinite(input.eventTimestampMs)
+        ? Math.min(now, Math.max(activeLog.checkInMs + 1000, Math.round(input.eventTimestampMs)))
+        : now;
+    const outMs = Math.max(rawEvtMs, activeLog.checkInMs + 1000);
     const m = evaluateAttendanceMetrics(user, shop, activeLog.checkInMs, outMs);
     activeLog.checkOutMs = outMs;
     activeLog.checkOutSource = "GPS";
@@ -2486,6 +2678,7 @@ export const localShopEngine = {
     }
 
     const closeNote = clampStr(note || "", 240) || `${user.name} closed the shop with Owner permission.`;
+    closeAllActiveOnShopClose(db, shop, now, user.name, user.id);
     recordShopEvent(db, shopId, {
       action: "CLOSED",
       timestamp: now,
@@ -2550,6 +2743,77 @@ export const localShopEngine = {
     db.notices.push(notice);
     saveLocalDb(db);
     return { notice };
+  },
+
+  recordEmployeeHeartbeat(
+    token: string,
+    input?: { distanceMeters?: number }
+  ): { ok: boolean; updatedAt: number } {
+    const { uid, shopId } = verifyLocalToken(token);
+    const db = loadLocalDb();
+    const activeLog = db.attendanceLogs.find(
+      (l) => l.shopId === shopId && l.employeeId === uid && l.status === "ACTIVE"
+    );
+    if (!activeLog) {
+      return { ok: false, updatedAt: 0 };
+    }
+    const now = Date.now();
+    activeLog.updatedAt = now;
+    if (typeof input?.distanceMeters === "number" && Number.isFinite(input.distanceMeters)) {
+      activeLog.distanceMeters = Math.max(0, Math.round(input.distanceMeters));
+    }
+    saveLocalDb(db);
+    return { ok: true, updatedAt: now };
+  },
+
+  closeStaleAttendanceAdmin(
+    token: string,
+    logId: string,
+    atLastSeen: boolean
+  ): { ok: boolean } {
+    const { uid, shopId } = requireLocalAdmin(token);
+    const db = loadLocalDb();
+    const shop = db.shops.find((s) => s.id === shopId);
+    const admin = db.users.find((u) => u.id === uid && u.shopId === shopId);
+    const log = db.attendanceLogs.find((l) => l.id === logId && l.shopId === shopId);
+    if (!shop || !admin || !log || log.status !== "ACTIVE") {
+      return { ok: false };
+    }
+    const now = Date.now();
+    const targetOut = atLastSeen
+      ? Math.max(log.checkInMs + 1000, Math.min(now, log.updatedAt || log.checkInMs + 1000))
+      : now;
+    const emp = db.users.find((u) => u.id === log.employeeId && u.shopId === shopId);
+    if (emp) {
+      const m = evaluateAttendanceMetrics(emp, shop, log.checkInMs, targetOut);
+      log.breakMinutes = m.breakMinutes;
+      log.lateMinutes = m.lateMinutes;
+      log.earlyLeaveMinutes = m.earlyLeaveMinutes;
+      log.overtimeMinutes = m.overtimeMinutes;
+      emp.isCheckedIn = false;
+      emp.updatedAt = now;
+    }
+    log.checkOutMs = targetOut;
+    log.checkOutSource = "ADMIN_OVERRIDE";
+    log.status = "COMPLETED";
+    log.notes = `${log.notes ? `${log.notes} · ` : ""}${
+      atLastSeen ? "মালিক কর্তৃক শেষ অ্যাক্টিভ সময়ে ক্লোজ" : "মালিক কর্তৃক ক্লোজ"
+    }`;
+    log.updatedAt = now;
+    recordAudit(
+      db,
+      {
+        action: "STALE_SHIFT_CLOSED",
+        actorId: admin.id,
+        actorName: admin.name,
+        actorRole: "ADMIN",
+        targetName: log.employeeName,
+        detail: `${admin.name} closed offline/stale shift for ${log.employeeName}`,
+      },
+      shopId
+    );
+    saveLocalDb(db);
+    return { ok: true };
   },
 
   mergeCloudShopSnapshot(input: {

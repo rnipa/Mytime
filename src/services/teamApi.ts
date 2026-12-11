@@ -480,6 +480,9 @@ export async function employeeAutoAttendanceApi(
     latitude: number;
     longitude: number;
     accuracy: number;
+    eventTimestampMs?: number;
+    passive?: boolean;
+    allowAfterManualOut?: boolean;
   }
 ): Promise<{ ok: boolean; isCheckedIn: boolean; distanceMeters: number; alreadyActive?: boolean }> {
   return apiFetch("/api/v2/employee/auto-attendance", {
@@ -488,6 +491,35 @@ export async function employeeAutoAttendanceApi(
     body: input,
     localFallback: isLocalEngineToken(token)
       ? () => localShopEngine.employeeAutoAttendance(token, input)
+      : undefined,
+  });
+}
+
+export async function recordEmployeeHeartbeatApi(
+  token: string,
+  input?: { distanceMeters?: number }
+): Promise<{ ok: boolean; updatedAt: number }> {
+  return apiFetch("/api/v2/employee/heartbeat", {
+    method: "POST",
+    token,
+    body: input || {},
+    localFallback: isLocalEngineToken(token)
+      ? () => localShopEngine.recordEmployeeHeartbeat(token, input)
+      : undefined,
+  });
+}
+
+export async function closeStaleAttendanceAdminApi(
+  token: string,
+  logId: string,
+  atLastSeen: boolean
+): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v2/admin/attendance/${encodeURIComponent(logId)}/close-stale`, {
+    method: "POST",
+    token,
+    body: { atLastSeen },
+    localFallback: isLocalEngineToken(token)
+      ? () => localShopEngine.closeStaleAttendanceAdmin(token, logId, atLastSeen)
       : undefined,
   });
 }

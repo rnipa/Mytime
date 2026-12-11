@@ -362,15 +362,141 @@ export function getLocalizedReminderCopy(
 
 interface NativeAndroidBridge {
   isNativeApp?: () => boolean;
+  hasNativeBackgroundService?: () => boolean;
   hasNotificationPermission?: () => boolean;
   requestNotificationPermission?: () => void;
+  hasBackgroundLocationPermission?: () => boolean;
+  requestBackgroundLocationPermission?: () => void;
+  isIgnoringBatteryOptimizations?: () => boolean;
+  requestIgnoreBatteryOptimizations?: () => void;
   showNotification?: (title: string, body: string, severity: string, isUrgent: boolean) => boolean;
+  startDutyForegroundService?: (
+    shopName: string,
+    employeeName: string,
+    checkInMs: number,
+    shopLat: number,
+    shopLng: number,
+    radiusMeters: number
+  ) => boolean;
+  updateDutyForegroundStatus?: (statusText: string) => void;
+  stopDutyForegroundService?: () => void;
+  consumePendingNativeEventsJson?: () => string;
+}
+
+export interface NativeBackgroundGpsEvent {
+  action: "AUTO_CHECKIN" | "AUTO_CHECKOUT";
+  latitude: number;
+  longitude: number;
+  accuracy: number;
+  distanceMeters: number;
+  timestampMs: number;
 }
 
 function getAndroidBridge(): NativeAndroidBridge | null {
   if (typeof window === "undefined") return null;
   const w = window as unknown as { AndroidBridge?: NativeAndroidBridge };
   return w.AndroidBridge ?? null;
+}
+
+export function hasNativeDutyService(): boolean {
+  const bridge = getAndroidBridge();
+  try {
+    return Boolean(bridge?.hasNativeBackgroundService?.());
+  } catch {
+    return false;
+  }
+}
+
+export function getNativeBackgroundStatus(): {
+  hasService: boolean;
+  hasBgLocation: boolean;
+  batteryUnrestricted: boolean;
+} {
+  const bridge = getAndroidBridge();
+  if (!bridge) {
+    return { hasService: false, hasBgLocation: false, batteryUnrestricted: false };
+  }
+  try {
+    return {
+      hasService: Boolean(bridge.hasNativeBackgroundService?.()),
+      hasBgLocation: Boolean(bridge.hasBackgroundLocationPermission?.()),
+      batteryUnrestricted: Boolean(bridge.isIgnoringBatteryOptimizations?.()),
+    };
+  } catch {
+    return { hasService: false, hasBgLocation: false, batteryUnrestricted: false };
+  }
+}
+
+export function requestNativeBackgroundSetup(): void {
+  const bridge = getAndroidBridge();
+  if (!bridge) return;
+  try {
+    if (!bridge.hasBackgroundLocationPermission?.()) {
+      bridge.requestBackgroundLocationPermission?.();
+    }
+    if (!bridge.isIgnoringBatteryOptimizations?.()) {
+      bridge.requestIgnoreBatteryOptimizations?.();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function syncDutyForegroundService(params: {
+  active: boolean;
+  shopName: string;
+  employeeName: string;
+  checkInMs?: number;
+  shopLat?: number | null;
+  shopLng?: number | null;
+  radiusMeters?: number;
+  statusText?: string;
+}): void {
+  const bridge = getAndroidBridge();
+  if (!bridge) return;
+  try {
+    if (!params.active) {
+      bridge.stopDutyForegroundService?.();
+      return;
+    }
+    if (typeof bridge.startDutyForegroundService === "function") {
+      bridge.startDutyForegroundService(
+        params.shopName,
+        params.employeeName,
+        params.checkInMs || Date.now(),
+        typeof params.shopLat === "number" ? params.shopLat : 0,
+        typeof params.shopLng === "number" ? params.shopLng : 0,
+        Math.max(5, Math.round(params.radiusMeters || 15))
+      );
+      if (params.statusText && typeof bridge.updateDutyForegroundStatus === "function") {
+        bridge.updateDutyForegroundStatus(params.statusText);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function consumeNativeBackgroundEvents(): NativeBackgroundGpsEvent[] {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.consumePendingNativeEventsJson !== "function") {
+    return [];
+  }
+  try {
+    const raw = bridge.consumePendingNativeEventsJson();
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(
+      (ev) =>
+        ev &&
+        (ev.action === "AUTO_CHECKOUT" || ev.action === "AUTO_CHECKIN") &&
+        typeof ev.latitude === "number" &&
+        typeof ev.longitude === "number"
+    );
+  } catch {
+    return [];
+  }
 }
 
 export async function requestSystemNotificationPermission(): Promise<NotificationPermission | "unsupported"> {

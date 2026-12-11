@@ -44,6 +44,7 @@ import {
 } from "lucide-react";
 import {
   addEmployeeAdminApi,
+  closeStaleAttendanceAdminApi,
   createWalletTxAdminApi,
   deleteAttendanceAdminApi,
   deleteEmployeeAdminApi,
@@ -942,10 +943,11 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             ? "দোকান খোলা (OPEN) করা হয়েছে।"
             : "Shop marked as OPEN."
           : lang === "bn"
-            ? "দোকান বন্ধ (CLOSED) করা হয়েছে।"
-            : "Shop marked as CLOSED."
+            ? "দোকান বন্ধ (CLOSED) করা হয়েছে এবং চলমান শিফট অটো Check-Out হয়েছে।"
+            : "Shop marked as CLOSED and active shifts checked out."
       );
       await onRefresh();
+      void syncAdminToCloudNow().catch(() => undefined);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed");
     } finally {
@@ -1718,6 +1720,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     <div className="divide-y divide-slate-200 dark:divide-slate-800">
                       {staffOnly.map((emp) => {
                         const st = statsByEmployee[emp.id];
+                        const activeLog = emp.isCheckedIn
+                          ? attendanceLogs.find((l) => l.employeeId === emp.id && l.status === "ACTIVE")
+                          : undefined;
+                        const lastPingMs = activeLog ? (activeLog.updatedAt || activeLog.checkInMs) : 0;
+                        const staleMins = activeLog ? Math.max(0, Math.floor((nowMs - lastPingMs) / 60000)) : 0;
+                        const isOfflineStale = Boolean(activeLog && staleMins >= 20);
                         return (
                           <div
                             key={emp.id}
@@ -1733,6 +1741,13 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                                 <span className={`text-xs font-semibold ${emp.isCheckedIn ? "text-emerald-600 dark:text-[#34D399]" : "text-slate-500"}`}>
                                   {emp.isCheckedIn ? (lang === "bn" ? "দোকানে উপস্থিত" : "In Shop") : lang === "bn" ? "চেক-আউট" : "Checked Out"}
                                 </span>
+                                {isOfflineStale && activeLog && (
+                                  <span className="text-[11px] font-bold text-amber-500">
+                                    · {lang === "bn"
+                                      ? `অফলাইন/অ্যাপ বন্ধ (${formatNumber(staleMins, nf)} মি. আগে পিং: ${formatTimeDhaka(lastPingMs, lang, nf)})`
+                                      : `App Offline (${staleMins}m since ping at ${formatTimeDhaka(lastPingMs, lang, nf)})`}
+                                  </span>
+                                )}
                               </div>
                               <div className="text-xs text-slate-500 font-mono-tabular flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                                 <span>{emp.shiftName} ({emp.shiftStart}–{emp.shiftEnd})</span>
@@ -1748,11 +1763,31 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                             </div>
 
                             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              {isOfflineStale && activeLog && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await closeStaleAttendanceAdminApi(token, activeLog.id, true);
+                                    onToast(
+                                      lang === "bn"
+                                        ? `${emp.name}-এর শিফট শেষ অ্যাক্টিভ সময় (${formatTimeDhaka(lastPingMs, lang, nf)}) অনুযায়ী ক্লোজ হয়েছে।`
+                                        : `Closed ${emp.name}'s shift at last seen time.`
+                                    );
+                                    await onRefresh();
+                                    void syncAdminToCloudNow().catch(() => undefined);
+                                  }}
+                                  className="min-h-[36px] px-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 text-xs font-semibold inline-flex items-center gap-1"
+                                >
+                                  <Clock className="w-3.5 h-3.5" />
+                                  <span>{lang === "bn" ? "শেষ পিংয়ে ক্লোজ" : "Close @ Last Ping"}</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={async () => {
                                   await toggleEmployeeAttendanceAdminApi(token, emp.id);
                                   await onRefresh();
+                                  void syncAdminToCloudNow().catch(() => undefined);
                                 }}
                                 className={`min-h-[36px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 ${
                                   emp.isCheckedIn
@@ -3008,6 +3043,18 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   >
                     <Download className="w-4 h-4" />
                     <span>{lang === "bn" ? "নতুন Android APK v3.0.0" : "Download APK v3.0.0"}</span>
+                  </a>
+                  <a
+                    href="/api/android-project/download"
+                    download="ShopTimeMaster-AndroidStudio.zip"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-2"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>
+                      {lang === "bn"
+                        ? "GitHub / Android Studio সোর্স জিপ (Native সার্ভিস)"
+                        : "GitHub / Android Studio Zip (Native Service)"}
+                    </span>
                   </a>
                 </div>
               </div>
